@@ -95,6 +95,9 @@ fn median(mut times: Vec<f64>) -> f64 {
     times[times.len() / 2]
 }
 
+/// Proofs after which a prover has built all its tables.
+const WARM_UP: usize = 20;
+
 fn bench_prove<const DEGREE: usize>(pp: &PublicParameters, iters: usize) {
     let label = b"dusk-network";
     let (prover, verifier) =
@@ -102,12 +105,16 @@ fn bench_prove<const DEGREE: usize>(pp: &PublicParameters, iters: usize) {
             .expect("compile failed");
     let circuit = BenchCircuit::<DEGREE>::default();
 
-    // Cold first proof (builds the lazy tables) + correctness check
+    // Cold first proof (builds most lazy tables) + correctness check
     let mut rng = StdRng::seed_from_u64(0x1234_5678);
     let t0 = Instant::now();
     let (proof, pi) = prover.prove(&mut rng, &circuit).expect("prove failed");
     let cold = t0.elapsed().as_secs_f64() * 1e3;
     verifier.verify(&proof, &pi).expect("verify failed");
+
+    for _ in 1..WARM_UP {
+        prover.prove(&mut rng, &circuit).unwrap();
+    }
 
     let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
@@ -145,11 +152,11 @@ fn bench_provers() {
     let pp = PublicParameters::setup(1 << 16, &mut StdRng::seed_from_u64(42))
         .expect("setup failed");
 
-    bench_prove::<{ 1 << 12 }>(&pp, 7);
-    bench_prove::<{ 1 << 13 }>(&pp, 7);
-    bench_prove::<{ 1 << 14 }>(&pp, 5);
-    bench_prove::<{ 1 << 15 }>(&pp, 5);
-    bench_prove::<{ 1 << 16 }>(&pp, 3);
+    bench_prove::<{ 1 << 12 }>(&pp, 31);
+    bench_prove::<{ 1 << 13 }>(&pp, 31);
+    bench_prove::<{ 1 << 14 }>(&pp, 21);
+    bench_prove::<{ 1 << 15 }>(&pp, 15);
+    bench_prove::<{ 1 << 16 }>(&pp, 15);
 }
 
 fn bench_verifier() {
