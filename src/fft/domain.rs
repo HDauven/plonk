@@ -424,7 +424,9 @@ pub(crate) mod alloc {
             &self,
             tau: &BlsScalar,
         ) -> BlsScalar {
-            tau.pow(&[self.size, 0, 0, 0]) - BlsScalar::one()
+            let power = (0..self.log_size_of_group)
+                .fold(*tau, |power, _| power.square());
+            power - BlsScalar::one()
         }
 
         /// Given that the domain size is `D`  
