@@ -240,9 +240,10 @@ pub(crate) mod alloc {
     use crate::commitment_scheme::{AggregateProof, OpeningKey};
     use crate::error::Error;
     use crate::fft::EvaluationDomain;
+    #[cfg(not(feature = "blst-backend"))]
+    use crate::proof_system::verifier_msm::verifier_msm_single;
     use crate::proof_system::verifier_msm::{
         DYNAMIC_POINT_COUNT, STATIC_POINT_COUNT, StaticVerifierTables,
-        verifier_msm_single,
     };
     use crate::proof_system::widget::{
         VerifierKey, arithmetic, ecc, logic, permutation, range,
@@ -672,26 +673,27 @@ pub(crate) mod alloc {
                 pub_inputs,
                 bind_selectors,
             )?;
-            let points = self.commitments();
 
             #[cfg(feature = "blst-backend")]
             {
+                // The points of the left sum come first.
+                let mut points = self.commitments();
+                points.rotate_right(2);
+                let mut scalars = prepared.dynamic_scalars;
+                scalars.rotate_right(2);
+                let fixed =
+                    Some((&static_tables.blst, &prepared.static_scalars));
+
+                let _ = static_points;
                 #[cfg(not(test))]
-                let _ = (verifier_key, static_points);
+                let _ = verifier_key;
 
                 #[cfg(test)]
                 {
-                    let (_left_projective, right_projective) =
-                        verifier_msm_single(
-                            static_points,
-                            static_tables,
-                            &prepared.static_scalars,
-                            &points,
-                            &prepared.dynamic_scalars,
-                            &points[DYNAMIC_POINT_COUNT - 2],
-                            &points[DYNAMIC_POINT_COUNT - 1],
-                            &prepared.u_challenge,
-                        );
+                    let right_projective =
+                        G1Projective::from(crate::blst_backend::verifier_msm(
+                            &points, &scalars, fixed,
+                        ));
                     let ref_data = _ref_data;
                     let f_points_full = [
                         self.a_comm.0,
@@ -740,14 +742,11 @@ pub(crate) mod alloc {
                     );
                 }
 
-                if !crate::blst_backend::verify_single_pipelined_blst(
-                    &static_tables.blst,
-                    &prepared.static_scalars,
+                if !crate::blst_backend::verify_blst(
                     &points,
-                    &prepared.dynamic_scalars,
-                    &points[DYNAMIC_POINT_COUNT - 2],
-                    &points[DYNAMIC_POINT_COUNT - 1],
-                    &prepared.u_challenge,
+                    &[BlsScalar::one(), prepared.u_challenge],
+                    &scalars,
+                    fixed,
                     &opening_key.blst_lines_x_h,
                     &opening_key.blst_lines_h,
                 ) {
@@ -758,6 +757,7 @@ pub(crate) mod alloc {
 
             #[cfg(not(feature = "blst-backend"))]
             {
+                let points = self.commitments();
                 let (left_projective, right_projective) = verifier_msm_single(
                     static_points,
                     static_tables,

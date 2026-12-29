@@ -14,15 +14,11 @@ use rand::rngs::StdRng;
 use super::commit::PROOFS_BEFORE_WIRE_TABLE;
 use super::fp_vector::{Engine, FpVector, Point, with_vector};
 use super::g1_fft::fft;
-use super::msm_table::{MsmTable, import_all};
-use super::verify::{
-    GLV_X_SQ_HI, GLV_X_SQ_LO, glv_straus_blst, msm_variable_base_proj,
-};
+use super::msm_small::{msm, msm_small};
+use super::msm_table::{MsmTable, X_SQ, import_all};
 use super::*;
 use crate::fft::EvaluationDomain;
-use crate::proof_system::verifier_msm::{
-    DYNAMIC_POINT_COUNT, STATIC_POINT_COUNT,
-};
+use crate::proof_system::verifier_msm::STATIC_POINT_COUNT;
 
 #[test]
 fn blst_g1_and_scalar_conversions_roundtrip() {
@@ -56,94 +52,6 @@ fn blst_g1_and_scalar_conversions_roundtrip() {
     assert!(decode_g1_compressed(&no_comp).is_err());
     assert!(decode_g1_compressed(&nonzero_inf).is_err());
     assert!(decode_g1_compressed(&[0u8; 48]).is_err());
-}
-
-#[test]
-fn blst_msm_matches_reference_across_sizes() {
-    let mut rng = StdRng::seed_from_u64(0xbeef_5678);
-    for n in [0usize, 1, 2, 17, 64, 129, 513] {
-        let pts: Vec<G1Affine> = (0..n)
-            .map(|_| {
-                G1Affine::from(
-                    G1Projective::generator() * BlsScalar::random(&mut rng),
-                )
-            })
-            .collect();
-        let scs: Vec<BlsScalar> =
-            (0..n).map(|_| BlsScalar::random(&mut rng)).collect();
-        let blst_pts = g1_affines_to_blst(&pts);
-
-        let expected = G1Affine::from(msm_variable_base(&pts, &scs));
-        assert_eq!(msm_g1(&blst_pts, &scs), expected, "n={n}");
-        assert_eq!(msm_g1_variable_base(&pts, &scs), expected, "var n={n}");
-    }
-
-    // Batch of 4 polynomials with different lengths and trailing zeros.
-    let n = 300;
-    let pts: Vec<G1Affine> = (0..n)
-        .map(|_| {
-            G1Affine::from(
-                G1Projective::generator() * BlsScalar::random(&mut rng),
-            )
-        })
-        .collect();
-    let blst_pts = g1_affines_to_blst(&pts);
-    let p0: Vec<BlsScalar> =
-        (0..n).map(|_| BlsScalar::random(&mut rng)).collect();
-    let mut p1: Vec<BlsScalar> =
-        (0..150).map(|_| BlsScalar::random(&mut rng)).collect();
-    p1.extend_from_slice(&[BlsScalar::zero(); 50]);
-    let p2: Vec<BlsScalar> = vec![BlsScalar::zero(); 80];
-    let p3: Vec<BlsScalar> =
-        (0..11).map(|_| BlsScalar::random(&mut rng)).collect();
-
-    let got = msm_g1_batch(&blst_pts, [&p0, &p1, &p2, &p3]);
-    assert_eq!(got[0], G1Affine::from(msm_variable_base(&pts, &p0)));
-    assert_eq!(got[1], G1Affine::from(msm_variable_base(&pts, &p1)));
-    assert_eq!(got[2], G1Affine::identity());
-    assert_eq!(got[3], G1Affine::from(msm_variable_base(&pts, &p3)));
-}
-
-#[test]
-fn blst_pairing_matches_reference_including_identities() {
-    let mut rng = StdRng::seed_from_u64(0xcafe_9999);
-    let x = BlsScalar::random(&mut rng);
-    let h = G2Affine::generator();
-    let x_h = G2Affine::from(G2Projective::generator() * x);
-    let lines_h = precompute_g2_lines(&h);
-    let lines_x_h = precompute_g2_lines(&x_h);
-
-    // Valid pair: e(-s*G, x*H) * e(s*x*G, H) == 1
-    let s = BlsScalar::random(&mut rng);
-    let left = G1Affine::from(-(G1Projective::generator() * s));
-    let right = G1Affine::from(G1Projective::generator() * (s * x));
-    assert!(verify_pairing_lines(&left, &right, &lines_x_h, &lines_h));
-
-    // Invalid pair
-    let bad_right = G1Affine::from(G1Projective::generator() * s);
-    assert!(!verify_pairing_lines(
-        &left, &bad_right, &lines_x_h, &lines_h
-    ));
-
-    // Identity edge cases
-    assert!(verify_pairing_lines(
-        &G1Affine::identity(),
-        &G1Affine::identity(),
-        &lines_x_h,
-        &lines_h
-    ));
-    assert!(!verify_pairing_lines(
-        &G1Affine::identity(),
-        &right,
-        &lines_x_h,
-        &lines_h
-    ));
-    assert!(!verify_pairing_lines(
-        &left,
-        &G1Affine::identity(),
-        &lines_x_h,
-        &lines_h
-    ));
 }
 
 #[test]
@@ -218,244 +126,62 @@ fn degenerate_powers_are_left_to_the_caller() {
 }
 
 #[test]
-fn blst_fr_invert_and_glv_match_reference() {
+fn fr_inverses_match_the_reference() {
     let mut rng = StdRng::seed_from_u64(0x6176_0001);
-    let x_sq_scalar = BlsScalar::from_raw([GLV_X_SQ_LO, GLV_X_SQ_HI, 0, 0]);
-    let edge_scalars = [
-        BlsScalar::one(),
-        -BlsScalar::one(),
-        x_sq_scalar,
-        x_sq_scalar - BlsScalar::one(),
-        x_sq_scalar + BlsScalar::one(),
-        -x_sq_scalar,
-    ];
-    for &s in &edge_scalars {
-        let inv = fr_invert_nonzero(&s);
-        assert_eq!(inv * s, BlsScalar::one());
-        assert_eq!(inv, s.invert().unwrap());
-    }
-    for _ in 0..64 {
-        let s = BlsScalar::random(&mut rng);
-        if s != BlsScalar::zero() {
-            assert_eq!(fr_invert_nonzero(&s), s.invert().unwrap());
-        }
-    }
-
-    // Test GLV Straus and GLV 129-bit Pippenger across small and large sizes.
-    for n in [1usize, 2, 11, 16, 24, 64, 176] {
-        let pts: Vec<G1Affine> = (0..n)
-            .map(|_| {
-                G1Affine::from(
-                    G1Projective::generator() * BlsScalar::random(&mut rng),
-                )
-            })
-            .collect();
-        let mut scs: Vec<BlsScalar> =
-            (0..n).map(|_| BlsScalar::random(&mut rng)).collect();
-        for (i, &es) in edge_scalars.iter().enumerate() {
-            if i < n {
-                scs[i] = es;
-            }
-        }
-        let blst_pts = g1_affines_to_blst(&pts);
-        let sbytes = scalars_to_le_bytes_vec(&scs);
-        let expected = G1Affine::from(msm_variable_base(&pts, &scs));
-        if n <= 24 {
-            assert_eq!(
-                blst_p1_to_g1_affine(&glv_straus_blst(&blst_pts, &sbytes)),
-                expected,
-                "glv_straus mismatch n={n}"
-            );
-        }
-        assert_eq!(
-            blst_p1_to_g1_affine(&msm_variable_base_proj(&pts, &scs)),
-            expected,
-            "msm_variable_base_proj mismatch n={n}"
-        );
+    let mut scalars = vec![BlsScalar::one(), -BlsScalar::one()];
+    scalars.resize_with(64, || BlsScalar::random(&mut rng));
+    for s in scalars {
+        assert_eq!(fr_invert_nonzero(&s), s.invert().unwrap());
     }
 }
 
 #[test]
-fn blst_static_comb_table_matches_reference() {
-    let mut rng = StdRng::seed_from_u64(0xc0ab_0001);
-    let mut pts: [G1Affine; STATIC_POINT_COUNT] = core::array::from_fn(|_| {
-        G1Affine::from(G1Projective::generator() * BlsScalar::random(&mut rng))
-    });
-    // Include identity slots to exercise `active_mask` skipping.
-    pts[2] = G1Affine::identity();
-    pts[9] = G1Affine::identity();
-    pts[15] = G1Affine::identity();
-
-    let tbl = BlstStaticVerifierTable::new(&pts);
-    for trial in 0..8 {
-        let mut scs: [BlsScalar; STATIC_POINT_COUNT] =
-            core::array::from_fn(|_| BlsScalar::random(&mut rng));
-        if trial == 0 {
-            scs.fill(BlsScalar::zero());
-        } else if trial == 1 {
-            scs[0] = BlsScalar::zero();
-            scs[7] = -BlsScalar::one();
-            scs[8] = BlsScalar::one();
-        }
-        let expected = G1Affine::from(msm_variable_base(&pts, &scs));
-        assert_eq!(
-            blst_p1_to_g1_affine(&tbl.eval_serial(&scs)),
-            expected,
-            "comb table mismatch trial={trial}"
-        );
-    }
-
-    // All-identity static table edge case.
-    let empty_tbl = BlstStaticVerifierTable::new(
-        &[G1Affine::identity(); STATIC_POINT_COUNT],
-    );
-    let scs: [BlsScalar; STATIC_POINT_COUNT] =
-        core::array::from_fn(|_| BlsScalar::random(&mut rng));
-    assert_eq!(
-        blst_p1_to_g1_affine(&empty_tbl.eval_serial(&scs)),
-        G1Affine::identity()
-    );
-}
-
-#[test]
-fn blst_pipelined_verify_matches_split() {
+fn pairing_checks_compare_both_sums() {
     let mut rng = StdRng::seed_from_u64(0x919e_0001);
     let x = BlsScalar::random(&mut rng);
-    let h = G2Affine::generator();
     let x_h = G2Affine::from(G2Projective::generator() * x);
-    let lines_h = precompute_g2_lines(&h);
+    let lines_h = precompute_g2_lines(&G2Affine::generator());
     let lines_x_h = precompute_g2_lines(&x_h);
+    let verify = |points: &[_], left: &[_], right: &[_], fixed| {
+        verify_blst(points, left, right, fixed, &lines_x_h, &lines_h)
+    };
 
-    let static_pts: [G1Affine; STATIC_POINT_COUNT] =
-        core::array::from_fn(|i| {
-            if i == 3 {
-                G1Affine::identity()
-            } else {
-                G1Affine::from(
-                    G1Projective::generator() * BlsScalar::random(&mut rng),
-                )
-            }
-        });
-    let static_tbl = BlstStaticVerifierTable::new(&static_pts);
-    let static_scs: [BlsScalar; STATIC_POINT_COUNT] =
-        core::array::from_fn(|_| BlsScalar::random(&mut rng));
-    let mut dyn_pts: [G1Affine; DYNAMIC_POINT_COUNT] =
-        core::array::from_fn(|_| {
-            G1Affine::from(
-                G1Projective::generator() * BlsScalar::random(&mut rng),
-            )
-        });
-    let mut dyn_scs: [BlsScalar; DYNAMIC_POINT_COUNT] =
-        core::array::from_fn(|_| BlsScalar::random(&mut rng));
-    let w_z =
-        G1Affine::from(G1Projective::generator() * BlsScalar::random(&mut rng));
-    let w_zw =
-        G1Affine::from(G1Projective::generator() * BlsScalar::random(&mut rng));
-    let u = BlsScalar::random(&mut rng);
+    let fixed = random_points(&mut rng, STATIC_POINT_COUNT);
+    let fixed_scalars =
+        [(); STATIC_POINT_COUNT].map(|_| BlsScalar::random(&mut rng));
+    let comb = Comb::new(fixed[..].try_into().unwrap());
+    let fixed_sum = msm_variable_base(&fixed, &fixed_scalars);
+    let fixed = Some((&comb, &fixed_scalars));
+    for n in [2, 11, 100] {
+        let mut points = random_points(&mut rng, n);
+        let mut random = |n| -> Vec<_> {
+            (0..n).map(|_| BlsScalar::random(&mut rng)).collect()
+        };
+        let left = random(n / 2);
+        let mut right = random(n);
 
-    // Adjust the last dynamic slot so `right == x * (w_z + u * w_zw)`,
-    // satisfying `e(-(w_z + u * w_zw), x * H) * e(right, H) == 1`.
-    let neg_left_proj = G1Projective::from(w_z) + G1Projective::from(w_zw) * u;
-    let target_right = neg_left_proj * x;
-    let partial_right = msm_variable_base(&static_pts, &static_scs)
-        + msm_variable_base(
-            &dyn_pts[..DYNAMIC_POINT_COUNT - 1],
-            &dyn_scs[..DYNAMIC_POINT_COUNT - 1],
-        );
-    dyn_pts[DYNAMIC_POINT_COUNT - 1] =
-        G1Affine::from(target_right - partial_right);
-    dyn_scs[DYNAMIC_POINT_COUNT - 1] = BlsScalar::one();
+        // Choose the last point so that the right sum is `x` times the left.
+        right[n - 1] = BlsScalar::one();
+        let left_sum = msm_variable_base(&points[..n / 2], &left);
+        let others = msm_variable_base(&points[..n - 1], &right[..n - 1]);
+        points[n - 1] = (left_sum * x - fixed_sum - others).into();
 
-    assert!(verify_single_pipelined_blst(
-        &static_tbl,
-        &static_scs,
-        &dyn_pts,
-        &dyn_scs,
-        &w_z,
-        &w_zw,
-        &u,
-        &lines_x_h,
-        &lines_h,
-    ));
-    // The points of the left sum come first.
-    let batch_pts = [&[w_z, w_zw], &dyn_pts[..]].concat();
-    let batch_scs = |scs: &[BlsScalar]| [&[BlsScalar::zero(); 2], scs].concat();
-    assert!(verify_batch_pipelined_blst(
-        &batch_pts,
-        &[BlsScalar::one(), u],
-        &batch_scs(&dyn_scs),
-        Some((&static_tbl, &static_scs)),
-        &lines_x_h,
-        &lines_h,
-    ));
+        assert!(verify(&points, &left, &right, fixed));
+        assert!(!verify(&points, &left, &right, None));
+        right[0] += BlsScalar::one();
+        assert!(!verify(&points, &left, &right, fixed));
+    }
 
-    // Perturb scalar -> both must reject.
-    let mut bad_dyn_scs = dyn_scs;
-    bad_dyn_scs[0] += BlsScalar::one();
-    assert!(!verify_single_pipelined_blst(
-        &static_tbl,
-        &static_scs,
-        &dyn_pts,
-        &bad_dyn_scs,
-        &w_z,
-        &w_zw,
-        &u,
-        &lines_x_h,
-        &lines_h,
-    ));
-    assert!(!verify_batch_pipelined_blst(
-        &batch_pts,
-        &[BlsScalar::one(), u],
-        &batch_scs(&bad_dyn_scs),
-        Some((&static_tbl, &static_scs)),
-        &lines_x_h,
-        &lines_h,
-    ));
-
-    // Identity edge cases: both identity -> accept; only one -> reject.
-    let zero_static = [BlsScalar::zero(); STATIC_POINT_COUNT];
-    let zero_dyn = [BlsScalar::zero(); DYNAMIC_POINT_COUNT];
-    assert!(verify_single_pipelined_blst(
-        &static_tbl,
-        &zero_static,
-        &dyn_pts,
-        &zero_dyn,
-        &G1Affine::identity(),
-        &G1Affine::identity(),
-        &u,
-        &lines_x_h,
-        &lines_h,
-    ));
-    assert!(!verify_single_pipelined_blst(
-        &static_tbl,
-        &static_scs,
-        &dyn_pts,
-        &dyn_scs,
-        &G1Affine::identity(),
-        &G1Affine::identity(),
-        &u,
-        &lines_x_h,
-        &lines_h,
-    ));
-    assert!(verify_batch_pipelined_blst(
-        &[],
-        &[],
-        &[],
-        None,
-        &lines_x_h,
-        &lines_h,
-    ));
-    assert!(!verify_batch_pipelined_blst(
-        &[w_z],
-        &[BlsScalar::one()],
-        &[BlsScalar::zero()],
-        None,
-        &lines_x_h,
-        &lines_h,
-    ));
+    // A sum may be infinity only if both are.
+    let point = [G1Affine::generator()];
+    let (zero, one) = ([BlsScalar::zero()], [BlsScalar::one()]);
+    assert!(verify(&[], &[], &[], None));
+    assert!(verify(&point, &zero, &zero, None));
+    assert!(!verify(&point, &one, &zero, None));
+    assert!(!verify(&point, &zero, &one, None));
 }
 
-fn random_points(rng: &mut StdRng, n: usize) -> Vec<G1Affine> {
+pub(super) fn random_points(rng: &mut StdRng, n: usize) -> Vec<G1Affine> {
     // A random walk is as good as independent points here, and faster.
     let step = G1Projective::generator() * BlsScalar::random(&mut *rng);
     let mut p = G1Projective::generator() * BlsScalar::random(&mut *rng);
@@ -473,7 +199,7 @@ fn random_points(rng: &mut StdRng, n: usize) -> Vec<G1Affine> {
 #[test]
 fn table_msm_matches_reference_for_every_engine_and_shape() {
     let mut rng = StdRng::seed_from_u64(0x7ab1_0001);
-    let x_sq = BlsScalar::from_raw([GLV_X_SQ_LO, GLV_X_SQ_HI, 0, 0]);
+    let x_sq = BlsScalar::from_raw([X_SQ as u64, (X_SQ >> 64) as u64, 0, 0]);
     let mut edges = vec![BlsScalar::zero(), BlsScalar::one(), x_sq];
     // Scalars whose GLV halves sit at the rounding and sign boundaries, and
     // digits at the signed-window boundaries.
@@ -570,15 +296,6 @@ fn table_msm_timing() {
     for log_n in env("LOG_MIN", 12)..=env("LOG_MAX", 16) {
         let n = 1usize << log_n;
         let p: [&[BlsScalar]; 4] = core::array::from_fn(|i| &polys[i][..n]);
-        if env("OLD", 1) == 1 {
-            let one = fastest(&mut || {
-                core::hint::black_box(msm_g1_batch(&points[..n], [p[0]]));
-            });
-            let four = fastest(&mut || {
-                core::hint::black_box(msm_g1_batch(&points[..n], p));
-            });
-            println!("2^{log_n} current: 1x {one:7.2} ms, 4x {four:7.2} ms");
-        }
         for engine in Engine::available().rev().take(env("ENGINES", 9)) {
             if env("FFT", 1) == 1 {
                 let roots =
@@ -694,41 +411,60 @@ fn verifier_component_timing() {
     use std::time::Instant;
 
     let mut rng = StdRng::seed_from_u64(0x7ab1_0004);
-    let points = random_points(&mut rng, 32);
+    // Multiples of one point would meet in additions.
+    let points: Vec<G1Affine> = (0..1 << 12)
+        .map(|_| {
+            (G1Projective::generator() * BlsScalar::random(&mut rng)).into()
+        })
+        .collect();
     let scalars: Vec<BlsScalar> =
         (0..32).map(|_| BlsScalar::random(&mut rng)).collect();
     let fixed: &[G1Affine; STATIC_POINT_COUNT] =
         points[..16].try_into().unwrap();
     let fixed_scalars: &[BlsScalar; STATIC_POINT_COUNT] =
         scalars[..16].try_into().unwrap();
-    let table = BlstStaticVerifierTable::new(fixed);
+    let comb = Comb::new(fixed);
     let blst_points = g1_affines_to_blst(&points);
-    let bytes = scalars_to_le_bytes_vec(&scalars);
     let lines = precompute_g2_lines(&G2Affine::generator());
     let mut ml = blst::blst_fp12::default();
     let ml_ptr = &raw mut ml;
 
     let time = |name: &str, f: &mut dyn FnMut()| {
         let mut best = f64::MAX;
-        for _ in 0..200 {
+        for _ in 0..100 {
             let t = Instant::now();
             f();
             best = best.min(t.elapsed().as_secs_f64() * 1e6);
         }
         println!("{name:24} {best:7.1} us");
     };
-    time("static comb (16)", &mut || {
-        core::hint::black_box(table.eval_serial(fixed_scalars));
-    });
-    time("GLV Straus (11)", &mut || {
-        core::hint::black_box(glv_straus_blst(
-            &blst_points[..11],
-            &bytes[..11 * 32],
-        ));
-    });
-    time("GLV Straus (1)", &mut || {
-        core::hint::black_box(glv_straus_blst(&blst_points[..1], &bytes[..32]));
-    });
+    for engine in Engine::available() {
+        println!("{engine:?}");
+        for (n, comb) in [
+            (0, Some((&comb, fixed_scalars))),
+            (1, None),
+            (2, None),
+            (11, None),
+            (11, Some((&comb, fixed_scalars))),
+            (32, None),
+        ] {
+            time(&format!("{n} points, comb {}", comb.is_some()), &mut || {
+                core::hint::black_box(msm_small(
+                    engine,
+                    &blst_points[..n],
+                    &scalars[..n],
+                    comb,
+                ));
+            });
+        }
+    }
+    for n in [16, 32, 33, 64, 128, 352, 1408, 4096] {
+        let scalars: Vec<_> =
+            (0..n).map(|_| BlsScalar::random(&mut rng)).collect();
+        time(&format!("MSM of {n} points"), &mut || {
+            core::hint::black_box(msm(&points[..n], &scalars, None));
+        });
+    }
     time("Miller loop", &mut || unsafe {
         blst::blst_miller_loop_lines(ml_ptr, lines.as_ptr(), &blst_points[0]);
     });

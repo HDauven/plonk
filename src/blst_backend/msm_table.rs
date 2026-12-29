@@ -21,7 +21,11 @@
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use blst::{blst_p1, blst_p1_affine};
+use blst::{
+    blst_fp, blst_fp_eucl_inverse, blst_fp_mul, blst_p1, blst_p1_affine,
+    blst_p1_affine_generator, blst_p1_double, blst_p1_from_affine,
+    blst_p1_mult, blst_p1_to_affine,
+};
 use dusk_bls12_381::BlsScalar;
 use rayon::prelude::*;
 
@@ -29,7 +33,6 @@ use super::fp_vector::{
     Engine, FpVector, Kernel, Point, Words, fp_add, fp_invert, fp_mul, fp_sqr,
     fp_sub, with_vector,
 };
-use super::verify::glv_beta;
 use super::{
     FP_ONE_MONT, fp_eq, fp_is_zero, fp_neg, p1_add, p1_double,
     scalar_to_blst_le_bytes,
@@ -37,12 +40,16 @@ use super::{
 
 /// Additions that share one field inversion.
 const BATCH: usize = 1024;
+/// Additions that share one inversion if two of them have equal abscissas.
+const COMPLETE_BATCH: usize = 32;
 /// Scalars recoded by one task.
 const RECODE_CHUNK: usize = 1024;
+/// Fewest points imported by one task.
+const IMPORT_LEN: usize = 512;
 /// Digits a bucket task aims for.
 const TASK_DIGITS: usize = 12 * 1024;
 
-const X_SQ: u128 = 0xac45_a401_0001_a402_0000_0001_0000_0000;
+pub(super) const X_SQ: u128 = 0xac45_a401_0001_a402_0000_0001_0000_0000;
 /// `floor(2^255 / x^2)`.
 const X_SQ_INV: u128 = 0xbe35_f678_f00f_d56e_b1fb_7291_7b67_f717;
 
@@ -52,38 +59,183 @@ pub(super) fn is_infinity(p: &blst_p1_affine) -> bool {
 }
 
 /// Marks a table reference whose point is subtracted.
-const NEGATE: u32 = 1 << 31;
-const NO_POINT: u32 = u32::MAX;
+pub(super) const NEGATE: u32 = 1 << 31;
+pub(super) const NO_POINT: u32 = u32::MAX;
+
+/// The points that references count through: those of the first table, then
+/// those of the second.
+pub(super) type Tables<'a> = [&'a [Point]; 2];
+
+#[inline(always)]
+fn lookup<'a>([first, second]: Tables<'a>, reference: u32) -> &'a Point {
+    let i = (reference & !NEGATE) as usize;
+    match first.get(i) {
+        Some(point) => point,
+        None => &second[i - first.len()],
+    }
+}
 
 /// Source of the operands of a round of additions.
 #[derive(Clone, Copy)]
 enum Operands<'a> {
-    /// References into the table, possibly with [`NEGATE`]. The sum of pair
+    /// References into the tables, possibly with [`NEGATE`]. The sum of pair
     /// `i` goes to arena slot `i`.
-    Table(&'a [Point]),
+    Table(Tables<'a>),
     /// Arena slots. The sum replaces the first operand.
     Arena,
 }
 
 /// Per-thread buffers of the bucket tasks.
 #[derive(Default)]
-struct Workspace {
+pub(super) struct Workspace {
     /// Table references sorted by bucket and GLV half.
-    refs: Vec<u32>,
+    pub(super) refs: Vec<u32>,
     /// Start of each bucket half in `refs`.
-    starts: Vec<u32>,
-    arena: Vec<Point>,
+    pub(super) starts: Vec<u32>,
+    pub(super) arena: Vec<Point>,
     /// Arena slots that still have to be summed, grouped by bucket half.
     live: Vec<u32>,
-    pairs: Vec<(u32, u32)>,
+    pub(super) pairs: Vec<(u32, u32)>,
     /// Arena slot of each bucket sum, or [`NO_POINT`].
-    slots: Vec<u32>,
+    pub(super) slots: Vec<u32>,
     /// Denominators and partial products of a batch.
     saved: Vec<u64>,
 }
 
+impl Workspace {
+    /// Add every pair of references to finite points. The sum of pair `i` goes
+    /// to arena slot `i`, with a product as its ordinate. Returns whether a sum
+    /// is infinity.
+    pub(super) fn sum_pairs<F: FpVector>(
+        &mut self,
+        f: F,
+        tables: Tables<'_>,
+    ) -> bool {
+        let sums = self.pairs.len();
+        if self.arena.len() < sums {
+            self.arena.resize(sums, Point::default());
+        }
+        let infinity = add_pairs(f, self, Operands::Table(tables), false);
+        f.run(ReduceOrdinates(&mut self.arena[..sums]));
+        infinity
+    }
+
+    /// Sum up the points of each bucket.
+    ///
+    /// `refs` and `starts` hold the references to the finite points of both
+    /// halves of each bucket. The second halves count `x^2` times. The slots of
+    /// the sums go to `slots`.
+    pub(super) fn sum_buckets<F: FpVector>(
+        &mut self,
+        f: F,
+        tables: Tables<'_>,
+        buckets: usize,
+    ) {
+        let total = self.refs.len();
+
+        // First round: pairs of table points. A point without a partner is
+        // copied behind the sums. `starts` then delimits arena slots in `live`.
+        self.pairs.clear();
+        let odd: usize = (0..2 * buckets)
+            .filter(|&k| (self.starts[k + 1] - self.starts[k]) & 1 == 1)
+            .count();
+        let sums = (total - odd) / 2;
+        if self.arena.len() < sums + odd {
+            self.arena.resize(sums + odd, Point::default());
+        }
+        self.live.clear();
+        let mut single = sums;
+        let mut begin = 0usize;
+        for k in 0..2 * buckets {
+            let end = self.starts[k + 1] as usize;
+            let (pairs, rest) = self.refs[begin..end].as_chunks::<2>();
+            for &[a, b] in pairs {
+                self.live.push(self.pairs.len() as u32);
+                self.pairs.push((a, b));
+            }
+            if let [r] = *rest {
+                let mut p = *lookup(tables, r);
+                if r & NEGATE != 0 {
+                    F::negate(&mut p.y);
+                }
+                self.arena[single] = p;
+                self.live.push(single as u32);
+                single += 1;
+            }
+            self.starts[k + 1] = self.live.len() as u32;
+            begin = end;
+        }
+        let mut infinity = add_pairs(f, self, Operands::Table(tables), false);
+
+        // Remaining rounds halve the slots of each bucket half in place.
+        let mut keys = 2 * buckets;
+        loop {
+            self.pairs.clear();
+            let mut kept = 0usize;
+            let mut begin = 0usize;
+            for k in 0..keys {
+                let end = self.starts[k + 1] as usize;
+                let mut i = begin;
+                while i < end {
+                    let slot = self.live[i];
+                    if i + 1 < end {
+                        self.pairs.push((slot, self.live[i + 1]));
+                    }
+                    self.live[kept] = slot;
+                    kept += 1;
+                    i += 2;
+                }
+                self.starts[k + 1] = kept as u32;
+                begin = end;
+            }
+            self.live.truncate(kept);
+            if !self.pairs.is_empty() {
+                infinity = add_pairs(f, self, Operands::Arena, infinity);
+                continue;
+            }
+            if keys == buckets {
+                break;
+            }
+
+            // One sum per bucket half is left. Map the `x^2` halves through
+            // the endomorphism, then merge the two halves of each bucket.
+            self.slots.clear();
+            self.slots.extend_from_slice(&self.live);
+            self.live.clear();
+            for k in (1..keys).step_by(2) {
+                if self.starts[k] != self.starts[k + 1] {
+                    self.live.push(self.slots[self.starts[k] as usize]);
+                }
+            }
+            f.run(NegPhi {
+                arena: &mut self.arena,
+                live: &self.live,
+            });
+            self.live.clear();
+            self.live.extend_from_slice(&self.slots);
+            for b in 0..buckets {
+                self.starts[b + 1] = self.starts[2 * b + 2];
+            }
+            keys = buckets;
+        }
+
+        self.slots.clear();
+        self.slots.resize(buckets, NO_POINT);
+        for b in 0..buckets {
+            if self.starts[b] != self.starts[b + 1] {
+                let slot = self.live[self.starts[b] as usize];
+                if !infinity
+                    || !is_infinity(&self.arena[slot as usize].export::<F>())
+                {
+                    self.slots[b] = slot;
+                }
+            }
+        }
+    }
+}
+
 std::thread_local! {
-    static WORKSPACE: RefCell<Workspace> = RefCell::default();
+    pub(super) static WORKSPACE: RefCell<Workspace> = RefCell::default();
 }
 
 /// Add pairs of points in any configuration, including equal, opposite and
@@ -105,8 +257,8 @@ fn add_pairs_complete<F: FpVector>(
 
     let load = |arena: &[Point], r: u32| -> blst_p1_affine {
         match operands {
-            Operands::Table(table) => {
-                let mut p = table[(r & !NEGATE) as usize].export::<F>();
+            Operands::Table(tables) => {
+                let mut p = lookup(tables, r).export::<F>();
                 if r & NEGATE != 0 {
                     fp_neg(&mut p.y);
                 }
@@ -182,27 +334,54 @@ fn add_pairs<F: FpVector>(
     operands: Operands<'_>,
     infinity: bool,
 ) -> bool {
-    let mut any = false;
+    let mut any = infinity;
     for (k, pairs) in ws.pairs.chunks(BATCH).enumerate() {
-        let first_slot = k * BATCH;
-        let done = !infinity
-            && f.run(AddBatch {
-                operands,
-                arena: &mut ws.arena,
-                pairs,
-                first_slot,
-                saved: &mut ws.saved,
-            });
-        if !done {
-            any |= add_pairs_complete::<F>(
-                operands,
-                &mut ws.arena,
-                pairs,
-                first_slot,
-            );
+        any |= add_batch(
+            f,
+            &mut ws.arena,
+            &mut ws.saved,
+            operands,
+            pairs,
+            k * BATCH,
+            infinity,
+        );
+    }
+    any
+}
+
+fn add_batch<F: FpVector>(
+    f: F,
+    arena: &mut [Point],
+    saved: &mut Vec<u64>,
+    operands: Operands<'_>,
+    pairs: &[(u32, u32)],
+    first_slot: usize,
+    infinity: bool,
+) -> bool {
+    if !infinity {
+        let done = f.run(AddBatch {
+            operands,
+            arena,
+            pairs,
+            first_slot,
+            saved,
+        });
+        if done {
+            return false;
+        }
+        // Isolate the pairs with equal abscissas.
+        if pairs.len() > COMPLETE_BATCH {
+            let mut any = false;
+            let half = pairs.len().div_ceil(2);
+            for (i, pairs) in pairs.chunks(half).enumerate() {
+                let first = first_slot + i * half;
+                any |=
+                    add_batch(f, arena, saved, operands, pairs, first, false);
+            }
+            return any;
         }
     }
-    infinity || any
+    add_pairs_complete::<F>(operands, arena, pairs, first_slot)
 }
 
 /// Operand pair that pads a partial vector: distinct abscissas, unused sum.
@@ -255,13 +434,10 @@ fn operands_of<'a, F: FpVector>(
     while l < F::LANES && l < pairs.len() {
         let (a, b) = pairs[l];
         let (p, q) = match operands {
-            Operands::Table(table) => {
+            Operands::Table(tables) => {
                 v.neg1[l] = ((a as i32) >> 31) as i64 as u64;
                 v.neg2[l] = ((b as i32) >> 31) as i64 as u64;
-                (
-                    &table[(a & !NEGATE) as usize],
-                    &table[(b & !NEGATE) as usize],
-                )
+                (lookup(tables, a), lookup(tables, b))
             }
             Operands::Arena => (&arena[a as usize], &arena[b as usize]),
         };
@@ -279,14 +455,13 @@ const PREFETCH: usize = 6;
 
 /// Fetch the table points of one vector of pairs into the cache.
 #[inline(always)]
-fn prefetch(table: &[Point], pairs: &[(u32, u32)]) {
+fn prefetch(tables: Tables<'_>, pairs: &[(u32, u32)]) {
     #[cfg(target_arch = "x86_64")]
     for &(a, b) in pairs {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 
         for r in [a, b] {
-            let line: *const i8 =
-                (&raw const table[(r & !NEGATE) as usize]).cast();
+            let line: *const i8 = (&raw const *lookup(tables, r)).cast();
             // SAFETY: every x86_64 CPU has SSE, and a prefetch never faults.
             // The second line starts inside the 96-byte point.
             unsafe {
@@ -296,7 +471,7 @@ fn prefetch(table: &[Point], pairs: &[(u32, u32)]) {
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (table, pairs);
+    let _ = (tables, pairs);
 }
 
 impl Kernel for AddBatch<'_> {
@@ -313,10 +488,10 @@ impl Kernel for AddBatch<'_> {
         let mut product = [f.one(), f.one()];
         let mut v = 0;
         while v < vectors {
-            if let Operands::Table(table) = self.operands {
+            if let Operands::Table(tables) = self.operands {
                 let ahead = (v + PREFETCH) * F::LANES;
                 if let Some(pairs) = self.pairs.get(ahead..) {
-                    prefetch(table, &pairs[..pairs.len().min(F::LANES)]);
+                    prefetch(tables, &pairs[..pairs.len().min(F::LANES)]);
                 }
             }
             let at = operands_of::<F>(
@@ -374,6 +549,81 @@ impl Kernel for AddBatch<'_> {
         }
         true
     }
+}
+
+/// Turn the ordinates of points into products.
+struct ReduceOrdinates<'a>(&'a mut [Point]);
+
+impl Kernel for ReduceOrdinates<'_> {
+    type Out = ();
+
+    #[inline(always)]
+    fn run<F: FpVector>(self, f: F) {
+        for points in self.0.chunks_mut(F::LANES) {
+            let mut y = [&PAD[0].y; 8];
+            let mut l = 0;
+            while l < points.len() {
+                y[l] = &points[l].y;
+                l += 1;
+            }
+            let product = f.mul(&f.load(&y), &f.one());
+            let mut ys = [[0u64; 6]; 8];
+            f.store(&product, &mut ys);
+            let mut l = 0;
+            while l < points.len() {
+                points[l].y = ys[l];
+                l += 1;
+            }
+        }
+    }
+}
+
+/// Return the BLS12-381 `Fp` cube root of unity `beta` (in `blst` Montgomery
+/// form) such that `phi(x, y) = (beta * x, y) = [-x^2]P` on G1. Derived and
+/// self-verified once against `G1::generator()` and `2 * G1::generator()` at
+/// initialization time.
+pub(super) fn glv_beta() -> &'static blst_fp {
+    static BETA: std::sync::OnceLock<blst_fp> = std::sync::OnceLock::new();
+    BETA.get_or_init(|| {
+        let x_sq_le = X_SQ.to_le_bytes();
+        let mut g_proj = blst_p1::default();
+        let mut g2_proj = blst_p1::default();
+        let mut g2_aff = blst_p1_affine::default();
+        let mut neg_xsq_g = blst_p1::default();
+        let mut neg_xsq_g_aff = blst_p1_affine::default();
+        let mut neg_xsq_g2 = blst_p1::default();
+        let mut neg_xsq_g2_aff = blst_p1_affine::default();
+        let g_aff: blst_p1_affine;
+        let mut inv_gx = blst_fp::default();
+        let mut beta = blst_fp::default();
+        let mut test_x = blst_fp::default();
+        // SAFETY: valid `blst` generator, point, and `Fp` pointers.
+        unsafe {
+            g_aff = *blst_p1_affine_generator();
+            blst_p1_from_affine(&mut g_proj, &g_aff);
+            blst_p1_double(&mut g2_proj, &g_proj);
+            blst_p1_to_affine(&mut g2_aff, &g2_proj);
+
+            blst_p1_mult(&mut neg_xsq_g, &g_proj, x_sq_le.as_ptr(), 128);
+            fp_neg(&mut neg_xsq_g.y);
+            blst_p1_to_affine(&mut neg_xsq_g_aff, &neg_xsq_g);
+
+            blst_p1_mult(&mut neg_xsq_g2, &g2_proj, x_sq_le.as_ptr(), 128);
+            fp_neg(&mut neg_xsq_g2.y);
+            blst_p1_to_affine(&mut neg_xsq_g2_aff, &neg_xsq_g2);
+
+            blst_fp_eucl_inverse(&mut inv_gx, &g_aff.x);
+            blst_fp_mul(&mut beta, &neg_xsq_g_aff.x, &inv_gx);
+            blst_fp_mul(&mut test_x, &g2_aff.x, &beta);
+        }
+        assert!(
+            fp_eq(&g_aff.y, &neg_xsq_g_aff.y)
+                && fp_eq(&test_x, &neg_xsq_g2_aff.x)
+                && fp_eq(&g2_aff.y, &neg_xsq_g2_aff.y),
+            "BLS12-381 GLV endomorphism self-check failed"
+        );
+        beta
+    })
 }
 
 /// Replace the arena points `live` by `-phi` of them.
@@ -498,17 +748,20 @@ const DOUBLE_CHUNK: usize = 256;
 
 /// Write `2^doublings` times each of up to [`DOUBLE_CHUNK`] finite points of
 /// `src` to `dst`, with one inversion. The new coordinates are products.
-struct DoubleAll<'a> {
-    src: &'a [Point],
-    dst: &'a mut [Point],
-    doublings: usize,
+///
+/// Returns `false` if a multiple is infinity, which it is not for a point of
+/// the curve, as that has an odd order.
+pub(super) struct DoubleAll<'a> {
+    pub(super) src: &'a [Point],
+    pub(super) dst: &'a mut [Point],
+    pub(super) doublings: usize,
 }
 
 impl Kernel for DoubleAll<'_> {
-    type Out = ();
+    type Out = bool;
 
     #[inline(always)]
-    fn run<F: FpVector>(self, f: F) {
+    fn run<F: FpVector>(self, f: F) -> bool {
         let (src, dst) = (self.src, self.dst);
         let count = src.len();
         assert!(count <= DOUBLE_CHUNK && count == dst.len());
@@ -531,10 +784,9 @@ impl Kernel for DoubleAll<'_> {
             i += F::LANES;
         }
 
-        assert!(
-            f.invert(&mut product),
-            "a multiple of a finite point of odd order is finite"
-        );
+        if !f.invert(&mut product) {
+            return false;
+        }
         while let Some(([x, y, z], before)) = points.pop() {
             let chain = points.len() & 1;
             let inv_z = f.mul(&product[chain], &before);
@@ -553,6 +805,7 @@ impl Kernel for DoubleAll<'_> {
                 l += 1;
             }
         }
+        true
     }
 }
 
@@ -598,7 +851,11 @@ pub(super) fn import_all<F: FpVector>(
     _: F,
     points: &[blst_p1_affine],
 ) -> Vec<Point> {
-    points.par_iter().map(Point::import::<F>).collect()
+    points
+        .par_iter()
+        .with_min_len(IMPORT_LEN)
+        .map(Point::import::<F>)
+        .collect()
 }
 
 /// Precomputed multiples of fixed bases, and the MSM over them.
@@ -660,35 +917,35 @@ impl MsmTable {
             return None;
         }
         let bases = with_vector!(engine, f => import_all(f, bases));
-        Some(Self::from_points(engine, &bases, window, copies))
+        Some(Self::from_points(engine, bases, window, copies))
     }
 
     /// Build a table over finite points whose ordinates are products.
     pub(super) fn from_points(
         engine: Engine,
-        bases: &[Point],
+        mut points: Vec<Point>,
         window: usize,
         copies: usize,
     ) -> Self {
         assert!((5..=16).contains(&window));
         let copies = copies.clamp(1, Self::windows(window));
         let groups = Self::windows(window).div_ceil(copies);
-        let n = bases.len();
+        let n = points.len();
         assert!(n * copies < NEGATE as usize);
 
-        let mut points = vec![Point::default(); n * copies];
-        points[..n].copy_from_slice(bases);
+        points.resize(n * copies, Point::default());
         for k in 1..copies {
             let (done, rest) = points.split_at_mut(n * k);
             rest[..n]
                 .par_chunks_mut(DOUBLE_CHUNK)
                 .zip(done[n * (k - 1)..].par_chunks(DOUBLE_CHUNK))
                 .for_each(|(dst, src)| {
-                    with_vector!(engine, f => f.run(DoubleAll {
+                    let finite = with_vector!(engine, f => f.run(DoubleAll {
                         src,
                         dst,
                         doublings: window * groups,
                     }));
+                    assert!(finite, "the bases have an odd order");
                 });
         }
 
@@ -809,105 +1066,7 @@ impl MsmTable {
             }
         }
 
-        // First round: pairs of table points. A point without a partner is
-        // copied behind the sums. `starts` then delimits arena slots in `live`.
-        ws.pairs.clear();
-        let odd: usize = (0..2 * buckets)
-            .filter(|&k| (ws.starts[k + 1] - ws.starts[k]) & 1 == 1)
-            .count();
-        let sums = (total - odd) / 2;
-        if ws.arena.len() < sums + odd {
-            ws.arena.resize(sums + odd, Point::default());
-        }
-        ws.live.clear();
-        let mut single = sums;
-        let mut begin = 0usize;
-        for k in 0..2 * buckets {
-            let end = ws.starts[k + 1] as usize;
-            let (pairs, rest) = ws.refs[begin..end].as_chunks::<2>();
-            for &[a, b] in pairs {
-                ws.live.push(ws.pairs.len() as u32);
-                ws.pairs.push((a, b));
-            }
-            if let [r] = *rest {
-                let mut p = self.points[(r & !NEGATE) as usize];
-                if r & NEGATE != 0 {
-                    F::negate(&mut p.y);
-                }
-                ws.arena[single] = p;
-                ws.live.push(single as u32);
-                single += 1;
-            }
-            ws.starts[k + 1] = ws.live.len() as u32;
-            begin = end;
-        }
-        let mut infinity =
-            add_pairs(f, ws, Operands::Table(&self.points), false);
-
-        // Remaining rounds halve the slots of each bucket half in place.
-        let mut keys = 2 * buckets;
-        loop {
-            ws.pairs.clear();
-            let mut kept = 0usize;
-            let mut begin = 0usize;
-            for k in 0..keys {
-                let end = ws.starts[k + 1] as usize;
-                let mut i = begin;
-                while i < end {
-                    let slot = ws.live[i];
-                    if i + 1 < end {
-                        ws.pairs.push((slot, ws.live[i + 1]));
-                    }
-                    ws.live[kept] = slot;
-                    kept += 1;
-                    i += 2;
-                }
-                ws.starts[k + 1] = kept as u32;
-                begin = end;
-            }
-            ws.live.truncate(kept);
-            if !ws.pairs.is_empty() {
-                infinity = add_pairs(f, ws, Operands::Arena, infinity);
-                continue;
-            }
-            if keys == buckets {
-                break;
-            }
-
-            // One sum per bucket half is left. Map the `x^2` halves through
-            // the endomorphism, then merge the two halves of each bucket.
-            ws.slots.clear();
-            ws.slots.extend_from_slice(&ws.live);
-            ws.live.clear();
-            for k in (1..keys).step_by(2) {
-                if ws.starts[k] != ws.starts[k + 1] {
-                    ws.live.push(ws.slots[ws.starts[k] as usize]);
-                }
-            }
-            f.run(NegPhi {
-                arena: &mut ws.arena,
-                live: &ws.live,
-            });
-            ws.live.clear();
-            ws.live.extend_from_slice(&ws.slots);
-            for b in 0..buckets {
-                ws.starts[b + 1] = ws.starts[2 * b + 2];
-            }
-            keys = buckets;
-        }
-
-        ws.slots.clear();
-        ws.slots.resize(buckets, NO_POINT);
-        for b in 0..buckets {
-            if ws.starts[b] != ws.starts[b + 1] {
-                let slot = ws.live[ws.starts[b] as usize];
-                if !infinity
-                    || !is_infinity(&ws.arena[slot as usize].export::<F>())
-                {
-                    ws.slots[b] = slot;
-                }
-            }
-        }
+        ws.sum_buckets(f, [&self.points, &[]], buckets);
         f.run(Fold {
             arena: &ws.arena,
             slots: &ws.slots,

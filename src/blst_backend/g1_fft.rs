@@ -24,9 +24,8 @@ use dusk_bls12_381::BlsScalar;
 use rayon::prelude::*;
 
 use super::fp_vector::{FpVector, Kernel, Point, Words};
-use super::msm_table::split_scalar;
+use super::msm_table::{glv_beta, split_scalar};
 use super::scalar_to_blst_le_bytes;
-use super::verify::glv_beta;
 
 /// Butterflies of one task.
 const CHUNK: usize = 512;

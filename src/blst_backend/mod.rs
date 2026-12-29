@@ -14,7 +14,7 @@
 mod commit;
 mod fp_vector;
 mod g1_fft;
-mod msm;
+mod msm_small;
 mod msm_table;
 #[cfg(target_arch = "x86_64")]
 mod simd;
@@ -38,16 +38,11 @@ use blst::{
 };
 pub(crate) use commit::CommitTables;
 use dusk_bls12_381::{BlsScalar, G1Affine, G2Affine};
-pub(crate) use msm::msm_g1_variable_base;
+pub(crate) use msm_small::Comb;
 #[cfg(test)]
-pub(crate) use msm::{msm_g1, msm_g1_batch};
+pub(crate) use msm_small::verifier_msm;
 use rayon::prelude::*;
-#[cfg(test)]
-pub(crate) use verify::verify_pairing_lines;
-pub(crate) use verify::{
-    BlstStaticVerifierTable, verifier_msm_single_blst,
-    verify_batch_pipelined_blst, verify_single_pipelined_blst,
-};
+pub(crate) use verify::verify_blst;
 
 // BLS12-381 scalars satisfy `s < r < 2^255`, so bit 255 is always 0.
 // Passing 256 bits guarantees zero terminal Booth carry for every Pippenger
@@ -259,29 +254,6 @@ fn scalar_to_blst_le_bytes(scalar: &BlsScalar) -> [u8; SCALAR_BYTES] {
     // SAFETY: valid input/output pointers.
     unsafe { blst_scalar_from_fr(&mut out, &fr) };
     out.b
-}
-
-/// Convert a slice of `BlsScalar`s into tightly packed 32-byte LE scalars.
-fn scalars_to_le_bytes_vec(scalars: &[BlsScalar]) -> Vec<u8> {
-    let n = scalars.len();
-    let mut out = vec![0u8; n * SCALAR_BYTES];
-    if n >= 1024 && rayon::current_num_threads() > 1 {
-        out.par_chunks_exact_mut(SCALAR_BYTES)
-            .zip(scalars.par_iter())
-            .for_each(|(dst, sc)| {
-                dst.copy_from_slice(&scalar_to_blst_le_bytes(sc));
-            });
-    } else {
-        for (dst, sc) in out
-            .as_chunks_mut::<SCALAR_BYTES>()
-            .0
-            .iter_mut()
-            .zip(scalars.iter())
-        {
-            *dst = scalar_to_blst_le_bytes(sc);
-        }
-    }
-    out
 }
 
 /// Decode a canonical 48-byte compressed BLS12-381 G1 point using `blst`

@@ -50,9 +50,9 @@ pub(crate) struct CommitTables {
 impl CommitTables {
     fn powers(&self, powers: &[G1Affine]) -> Option<&MsmTable> {
         get_or_build(&self.powers, || {
-            let engine = Engine::available().last()?;
             let (window, copies) = shape(powers.len());
-            MsmTable::new(engine, &g1_affines_to_blst(powers), window, copies)
+            let powers = g1_affines_to_blst(powers);
+            MsmTable::new(Engine::fastest(), &powers, window, copies)
         })
         .as_ref()
     }
@@ -91,7 +91,7 @@ impl CommitTables {
             let bases =
                 with_vector!(engine, f => wire_bases(f, powers, domain))?;
             let (window, copies) = shape(bases.len());
-            Some(MsmTable::from_points(engine, &bases, window, copies))
+            Some(MsmTable::from_points(engine, bases, window, copies))
         })
         .as_ref()?;
 

@@ -42,6 +42,11 @@ impl Point {
         }
     }
 
+    /// Whether this is infinity, for an imported point.
+    pub(super) fn is_zero(&self) -> bool {
+        self.x == [0; 6] && self.y == [0; 6]
+    }
+
     pub(super) fn export<F: FpVector>(&self) -> blst_p1_affine {
         blst_p1_affine {
             x: F::export(&self.x),
@@ -375,6 +380,10 @@ impl Engine {
             Simd::<Avx512Ifma>::detect().map(Self::Avx512Ifma),
         ];
         engines.into_iter().flatten()
+    }
+
+    pub(super) fn fastest() -> Self {
+        Self::available().last().unwrap_or(Self::Scalar(Scalar))
     }
 }
 

@@ -376,7 +376,7 @@ impl Verifier {
 
         #[cfg(feature = "blst-backend")]
         {
-            let is_valid = crate::blst_backend::verify_batch_pipelined_blst(
+            let is_valid = crate::blst_backend::verify_blst(
                 &points,
                 &scalars.left,
                 &scalars.right,
@@ -833,7 +833,7 @@ impl<'a> BatchVerifier<'a> {
 
         #[cfg(feature = "blst-backend")]
         {
-            let is_valid = crate::blst_backend::verify_batch_pipelined_blst(
+            let is_valid = crate::blst_backend::verify_blst(
                 &points,
                 &left,
                 &right,
