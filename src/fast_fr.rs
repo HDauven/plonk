@@ -1050,7 +1050,8 @@ unsafe fn poly_ruffini_adx(
     quotient
 }
 
-/// Accumulate `out_chunk[j] = sum_k scalar_k * poly_k[start + j]` using ADX/BMI2.
+/// Accumulate `out_chunk[j] = sum_k scalar_k * poly_k[start + j]` using
+/// ADX/BMI2.
 pub(crate) fn poly_lincomb_chunk_fast(
     terms: &[(BlsScalar, &[BlsScalar])],
     start: usize,

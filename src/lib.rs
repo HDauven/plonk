@@ -29,11 +29,14 @@
 //! - Zachary J. Williamson (Aztec Protocol)
 //! - Oana Ciobotaru
 //!
-//! This crate contains a pure-rust implementation done by the
+//! This crate contains a Rust implementation done by the
 //! [Dusk team](dusk.network) of this algorithm using as a reference
 //! implementation this one done by the creators of the protocol:
 //!
 //! <https://github.com/AztecProtocol/barretenberg/tree/master/cpp/src/barretenberg/plonk/>
+//!
+//! The default `blst-backend` feature adds `blst`'s C and assembly. Builds
+//! without it are pure Rust.
 
 // Bitshift/Bitwise ops are allowed to gain performance.
 #![allow(clippy::suspicious_arithmetic_impl)]

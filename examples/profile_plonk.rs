@@ -102,9 +102,11 @@ fn bench_prove<const DEGREE: usize>(pp: &PublicParameters, iters: usize) {
             .expect("compile failed");
     let circuit = BenchCircuit::<DEGREE>::default();
 
-    // Warmup + correctness check
+    // Cold first proof (builds the lazy tables) + correctness check
     let mut rng = StdRng::seed_from_u64(0x1234_5678);
+    let t0 = Instant::now();
     let (proof, pi) = prover.prove(&mut rng, &circuit).expect("prove failed");
+    let cold = t0.elapsed().as_secs_f64() * 1e3;
     verifier.verify(&proof, &pi).expect("verify failed");
 
     let mut samples = Vec::with_capacity(iters);
@@ -116,7 +118,7 @@ fn bench_prove<const DEGREE: usize>(pp: &PublicParameters, iters: usize) {
     }
     let pow = DEGREE.trailing_zeros();
     println!(
-        "Prove 2^{pow:2} ({DEGREE:6} gates): median = {:8.2} ms  (min = {:8.2} ms)",
+        "Prove 2^{pow:2} ({DEGREE:6} gates): median = {:8.2} ms  (min = {:8.2} ms, first = {cold:8.2} ms)",
         median(samples.clone()),
         samples.iter().copied().fold(f64::INFINITY, f64::min),
     );
@@ -138,14 +140,15 @@ fn main() {
     bench_prove::<{ 1 << 15 }>(&pp, 5);
     bench_prove::<{ 1 << 16 }>(&pp, 3);
 
-    // Verification benchmarks (32 public inputs, matching benches/verification.rs)
+    // Verification benchmarks (32 public inputs, matching
+    // benches/verification.rs)
     let pp_v = PublicParameters::setup(1 << 6, &mut StdRng::seed_from_u64(99))
         .expect("setup failed");
     let (prover_v, verifier_v) =
         Compiler::compile::<VerificationCircuit>(&pp_v, b"dusk-network")
             .expect("compile failed");
     let mut rng = StdRng::seed_from_u64(777);
-    let pairs: Vec<(Proof, Vec<BlsScalar>)> = (0..64)
+    let pairs: Vec<(Proof, Vec<BlsScalar>)> = (0..1024)
         .map(|_| {
             prover_v
                 .prove(&mut rng, &VerificationCircuit)
@@ -189,7 +192,7 @@ fn main() {
         median(ver_samples)
     );
 
-    for k in [16usize, 32, 64] {
+    for k in [16usize, 32, 64, 256, 1024] {
         let items: Vec<(&Proof, &[BlsScalar])> = pairs[..k]
             .iter()
             .map(|(p, pi)| (p, pi.as_slice()))
@@ -199,14 +202,14 @@ fn main() {
         let mut samples = Vec::new();
         for _ in 0..9 {
             let t0 = Instant::now();
-            for _ in 0..10 {
+            for _ in 0..5 {
                 verifier_v.verify_batch(black_box(&items)).unwrap();
             }
-            samples.push(t0.elapsed().as_secs_f64() * 1e3 / 10.0);
+            samples.push(t0.elapsed().as_secs_f64() * 1e3 / 5.0);
         }
         let med = median(samples);
         println!(
-            "Verify batch {k:2} (32 PI):      median = {:8.2} ms  ({:6.1} us/proof)",
+            "Verify batch {k:4} (32 PI):      median = {:8.2} ms  ({:6.1} us/proof)",
             med,
             med * 1e3 / k as f64
         );

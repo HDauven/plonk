@@ -600,7 +600,7 @@ impl Composer {
         let mut public_input_indexes: Vec<_> =
             self.public_inputs.keys().copied().collect();
 
-        public_input_indexes.as_mut_slice().sort();
+        public_input_indexes.sort();
 
         public_input_indexes
     }

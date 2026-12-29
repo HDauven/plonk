@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add the `blst-backend` feature, which runs G1, G2 and pairing arithmetic on `blst`
+- Add `Verifier::verify_batch` and `Verifier::verify_batch_with_version`
+- Add `BatchVerifier`, which verifies proofs of different circuits together
+- Add `Error::IncompatibleOpeningKey`
+
 ### Changed
 
+- Enable `blst-backend` by default, which compiles C and assembly; build with `--no-default-features --features std` for a pure-Rust crate
+- Share the keys and tables of a `Prover` between its clones when `std` is enabled
+- Build the quotient tables of a `Prover` in its first proof instead of in `Compiler::compile` and `Prover::try_from_bytes`
 - Optimize linearization, permutation vector construction, and opening rounds in `Prover::prove` [#1030]
 - Fuse quotient polynomial evaluation and hoist widget challenges in `Prover::prove` [#1029]
 - Optimize FFT transforms and polynomial evaluation in `Prover::prove` [#1028]
