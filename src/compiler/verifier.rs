@@ -363,126 +363,60 @@ impl Verifier {
             }
         }
 
-        let mut batch_transcript =
-            Transcript::new(b"dusk-plonk-verify-batch-v1");
-        self.opening_key.append_to_transcript(&mut batch_transcript);
-        batch_transcript.append_u64(b"version", version_tag(version));
-        self.append_context_to_batch_transcript(&mut batch_transcript);
-        batch_transcript.append_u64(b"batch-len", items.len() as u64);
-        for (proof, pi) in items {
-            proof.append_to_batch_transcript(&mut batch_transcript);
-            let pi = pi.as_ref();
-            batch_transcript.append_u64(b"pi-len", pi.len() as u64);
-            for scalar in pi {
-                batch_transcript.append_scalar(b"pi", scalar);
-            }
-        }
-        let rhos = sample_batch_randomizers(&mut batch_transcript, items.len());
+        let proofs: Vec<_> = items.iter().map(|(proof, _)| *proof).collect();
+        let (prepared, points) = join(
+            || {
+                prepare_all(items, |(proof, public_inputs)| {
+                    self.prepare_one(proof, public_inputs.as_ref(), version)
+                })
+            },
+            || batch_points(&proofs),
+        );
+        let scalars = self.combine_batch(&prepared?, version);
 
-        let prepared = self.prepare_batch_items(items, version)?;
-
-        let mut merged_static = [BlsScalar::zero(); STATIC_POINT_COUNT];
         #[cfg(feature = "blst-backend")]
         {
-            let mut left_pts = Vec::with_capacity(2 * items.len());
-            let mut left_scs = Vec::with_capacity(2 * items.len());
-            let mut right_dyn_pts =
-                Vec::with_capacity(DYNAMIC_POINT_COUNT * items.len());
-            let mut right_dyn_scs =
-                Vec::with_capacity(DYNAMIC_POINT_COUNT * items.len());
-
-            for (prep, &rho) in prepared.iter().zip(rhos.iter()) {
-                if rho == BlsScalar::one() {
-                    for (dst, src) in
-                        merged_static.iter_mut().zip(prep.static_scalars.iter())
-                    {
-                        *dst += *src;
-                    }
-                    left_pts.push(prep.w_z);
-                    left_scs.push(BlsScalar::one());
-                    left_pts.push(prep.w_zw);
-                    left_scs.push(prep.u_challenge);
-                    right_dyn_pts.extend_from_slice(&prep.dynamic_points);
-                    right_dyn_scs.extend_from_slice(&prep.dynamic_scalars);
-                } else {
-                    for (dst, src) in
-                        merged_static.iter_mut().zip(prep.static_scalars.iter())
-                    {
-                        *dst += rho * *src;
-                    }
-                    left_pts.push(prep.w_z);
-                    left_scs.push(rho);
-                    left_pts.push(prep.w_zw);
-                    left_scs.push(rho * prep.u_challenge);
-                    right_dyn_pts.extend_from_slice(&prep.dynamic_points);
-                    for sc in &prep.dynamic_scalars {
-                        right_dyn_scs.push(rho * *sc);
-                    }
-                }
-            }
-
-            if !crate::blst_backend::verify_batch_pipelined_blst(
-                &left_pts,
-                &left_scs,
-                &right_dyn_pts,
-                &right_dyn_scs,
-                Some((&self.static_tables.blst, &merged_static)),
+            let is_valid = crate::blst_backend::verify_batch_pipelined_blst(
+                &points,
+                &scalars.left,
+                &scalars.right,
+                Some((&self.static_tables.blst, &scalars.static_scalars)),
                 &self.opening_key.blst_lines_x_h,
                 &self.opening_key.blst_lines_h,
-            ) {
-                return Err(Error::ProofVerificationError);
-            }
-            Ok(())
+            );
+            is_valid.then_some(()).ok_or(Error::ProofVerificationError)
         }
         #[cfg(not(feature = "blst-backend"))]
         {
-            let mut left_pts = Vec::with_capacity(2 * items.len());
-            let mut left_scs = Vec::with_capacity(2 * items.len());
-            let mut right_pts = Vec::with_capacity(
-                STATIC_POINT_COUNT + DYNAMIC_POINT_COUNT * items.len(),
-            );
-            let mut right_scs = Vec::with_capacity(
-                STATIC_POINT_COUNT + DYNAMIC_POINT_COUNT * items.len(),
-            );
+            let BatchScalars {
+                static_scalars,
+                left,
+                mut right,
+            } = scalars;
+            let mut points = points;
+            points.extend_from_slice(&self.static_points);
+            right.extend_from_slice(&static_scalars);
 
-            right_pts.extend_from_slice(&self.static_points);
-            right_scs.resize(STATIC_POINT_COUNT, BlsScalar::zero());
-
-            for (prep, &rho) in prepared.iter().zip(rhos.iter()) {
-                if rho == BlsScalar::one() {
-                    for (dst, src) in
-                        merged_static.iter_mut().zip(prep.static_scalars.iter())
-                    {
-                        *dst += *src;
-                    }
-                    left_pts.push(prep.w_z);
-                    left_scs.push(BlsScalar::one());
-                    left_pts.push(prep.w_zw);
-                    left_scs.push(prep.u_challenge);
-                    right_pts.extend_from_slice(&prep.dynamic_points);
-                    right_scs.extend_from_slice(&prep.dynamic_scalars);
-                } else {
-                    for (dst, src) in
-                        merged_static.iter_mut().zip(prep.static_scalars.iter())
-                    {
-                        *dst += rho * *src;
-                    }
-                    left_pts.push(prep.w_z);
-                    left_scs.push(rho);
-                    left_pts.push(prep.w_zw);
-                    left_scs.push(rho * prep.u_challenge);
-                    right_pts.extend_from_slice(&prep.dynamic_points);
-                    for sc in &prep.dynamic_scalars {
-                        right_scs.push(rho * *sc);
-                    }
-                }
-            }
-            right_scs[..STATIC_POINT_COUNT].copy_from_slice(&merged_static);
-
-            let left = -msm_public_variable_base(&left_pts, &left_scs);
-            let right = msm_public_variable_base(&right_pts, &right_scs);
+            let left = -msm_public_variable_base(&points[..left.len()], &left);
+            let right = msm_public_variable_base(&points, &right);
             Proof::verify_pairing(&self.opening_key, left, right)
         }
+    }
+
+    /// Weighs the proofs of a batch with randomizers from its transcript.
+    fn combine_batch(
+        &self,
+        prepared: &[PreparedVerification],
+        version: PlonkVersion,
+    ) -> BatchScalars {
+        let mut transcript = Transcript::new(b"dusk-plonk-verify-batch-v1");
+        self.opening_key.append_to_transcript(&mut transcript);
+        transcript.append_u64(b"version", version_tag(version));
+        self.append_context_to_batch_transcript(&mut transcript);
+        transcript.append_u64(b"batch-len", prepared.len() as u64);
+        let rhos = sample_batch_randomizers(&mut transcript, prepared);
+
+        BatchScalars::new(prepared, &rhos)
     }
 
     fn prepare_one(
@@ -503,33 +437,6 @@ impl Verifier {
             public_inputs,
             bind_selectors,
         )
-    }
-
-    fn prepare_batch_items<P>(
-        &self,
-        items: &[(&Proof, P)],
-        version: PlonkVersion,
-    ) -> Result<Vec<PreparedVerification>, Error>
-    where
-        P: AsRef<[BlsScalar]> + Sync,
-    {
-        #[cfg(feature = "std")]
-        if items.len() >= 4 && rayon::current_num_threads() > 1 {
-            use rayon::prelude::*;
-
-            return items
-                .par_iter()
-                .with_min_len(2)
-                .map(|(proof, pi)| {
-                    self.prepare_one(proof, pi.as_ref(), version)
-                })
-                .collect();
-        }
-
-        items
-            .iter()
-            .map(|(proof, pi)| self.prepare_one(proof, pi.as_ref(), version))
-            .collect()
     }
 
     fn append_context_to_batch_transcript(&self, transcript: &mut Transcript) {
@@ -559,23 +466,183 @@ const fn version_tag(version: PlonkVersion) -> u64 {
     }
 }
 
+/// Derives the weight of each proof in the combined check of a batch: the
+/// powers of a challenge, starting with 1.
+///
+/// `transcript` has to bind the opening key and the circuit and version of
+/// every proof. The proofs themselves are bound through `u_challenge`, the
+/// last challenge of their own transcripts: it depends on the public inputs
+/// and on every commitment and evaluation. The transcripts are replayed in
+/// parallel, so only one scalar per proof is absorbed serially.
+///
+/// The combined check evaluates a polynomial at the challenge, whose
+/// coefficients are the defects of the proofs. If one of the `n` proofs is
+/// invalid, this polynomial is not zero and has fewer than `n` roots, so the
+/// check passes with a probability below `n / 2^254`.
 fn sample_batch_randomizers(
     transcript: &mut Transcript,
-    count: usize,
+    prepared: &[PreparedVerification],
 ) -> Vec<BlsScalar> {
-    let mut rhos = Vec::with_capacity(count);
-    if count == 0 {
-        return rhos;
+    for proof in prepared {
+        transcript.append_scalar(b"u_challenge", &proof.u_challenge);
     }
-    rhos.push(BlsScalar::one());
-    for _ in 1..count {
-        let mut rho = transcript.challenge_scalar(b"batch-rho");
-        while rho == BlsScalar::zero() {
-            rho = transcript.challenge_scalar(b"batch-rho");
+
+    // The first proof would be the only one that counts with a zero.
+    let mut rho = transcript.challenge_scalar(b"batch-rho");
+    while rho == BlsScalar::zero() {
+        rho = transcript.challenge_scalar(b"batch-rho");
+    }
+    core::iter::successors(Some(BlsScalar::one()), |power| Some(power * rho))
+        .take(prepared.len())
+        .collect()
+}
+
+/// Prepares every proof of a batch, in parallel with `std`.
+fn prepare_all<T: Sync>(
+    items: &[T],
+    prepare: impl Fn(&T) -> Result<PreparedVerification, Error> + Sync,
+) -> Result<Vec<PreparedVerification>, Error> {
+    #[cfg(feature = "std")]
+    {
+        use rayon::prelude::*;
+
+        items.par_iter().with_min_len(2).map(&prepare).collect()
+    }
+    #[cfg(not(feature = "std"))]
+    items.iter().map(prepare).collect()
+}
+
+/// Runs both closures, in parallel with `std`.
+///
+/// This wakes the threads once for the parallel work of both.
+fn join<A: Send, B: Send>(
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    #[cfg(feature = "std")]
+    {
+        rayon::join(a, b)
+    }
+    #[cfg(not(feature = "std"))]
+    (a(), b())
+}
+
+/// Last commitments of a proof, which are the points of the left sum of a
+/// check.
+const OPENING_COUNT: usize = 2;
+
+/// Fills `batch` with values for the commitments of all proofs: first those of
+/// the openings of each proof, then those of its other commitments.
+fn arrange_batch<T: Copy + Send>(
+    batch: &mut [T],
+    of_proof: impl Fn(usize) -> [T; DYNAMIC_POINT_COUNT] + Sync,
+) {
+    const OTHER_COUNT: usize = DYNAMIC_POINT_COUNT - OPENING_COUNT;
+
+    let len = batch.len() / DYNAMIC_POINT_COUNT;
+    let (openings, others) = batch.split_at_mut(OPENING_COUNT * len);
+    let fill = |(i, (openings, others)): (usize, (&mut [T], &mut [T]))| {
+        let values = of_proof(i);
+        others.copy_from_slice(&values[..OTHER_COUNT]);
+        openings.copy_from_slice(&values[OTHER_COUNT..]);
+    };
+    #[cfg(feature = "std")]
+    {
+        use rayon::prelude::*;
+
+        openings
+            .par_chunks_exact_mut(OPENING_COUNT)
+            .zip(others.par_chunks_exact_mut(OTHER_COUNT))
+            .enumerate()
+            .with_min_len(32)
+            .for_each(fill);
+    }
+    #[cfg(not(feature = "std"))]
+    for i in 0..len {
+        fill((
+            i,
+            (
+                &mut openings[OPENING_COUNT * i..][..OPENING_COUNT],
+                &mut others[OTHER_COUNT * i..][..OTHER_COUNT],
+            ),
+        ));
+    }
+}
+
+/// The commitments of all proofs, in the order of [`arrange_batch`].
+fn batch_points(proofs: &[&Proof]) -> Vec<G1Affine> {
+    let mut points =
+        vec![G1Affine::identity(); DYNAMIC_POINT_COUNT * proofs.len()];
+    arrange_batch(&mut points, |i| proofs[i].commitments());
+    points
+}
+
+/// Scalars of the points in the combined check of a batch.
+pub(crate) struct BatchScalars {
+    /// Of the static points of the circuit in the right sum.
+    pub(crate) static_scalars: [BlsScalar; STATIC_POINT_COUNT],
+    /// Of the first points of the batch in the left sum.
+    pub(crate) left: Vec<BlsScalar>,
+    /// Of all points of the batch in the right sum.
+    pub(crate) right: Vec<BlsScalar>,
+}
+
+impl BatchScalars {
+    /// Adds up the checks of all proofs, weighted with `rhos`.
+    fn new(prepared: &[PreparedVerification], rhos: &[BlsScalar]) -> Self {
+        const ZEROS: [BlsScalar; STATIC_POINT_COUNT] =
+            [BlsScalar::zero(); STATIC_POINT_COUNT];
+
+        let weigh = |(proof, rho): (&PreparedVerification, &BlsScalar)| {
+            proof.static_scalars.map(|scalar| rho * scalar)
+        };
+        let add = |a: [BlsScalar; STATIC_POINT_COUNT],
+                   b: [BlsScalar; STATIC_POINT_COUNT]| {
+            core::array::from_fn(|i| a[i] + b[i])
+        };
+        let static_sum = || {
+            #[cfg(feature = "std")]
+            {
+                use rayon::prelude::*;
+
+                prepared
+                    .par_iter()
+                    .zip(rhos)
+                    .with_min_len(32)
+                    .map(weigh)
+                    .reduce(|| ZEROS, add)
+            }
+            #[cfg(not(feature = "std"))]
+            prepared.iter().zip(rhos).map(weigh).fold(ZEROS, add)
+        };
+        let (static_scalars, [left, right]) =
+            join(static_sum, || weigh_points(prepared, rhos));
+
+        Self {
+            static_scalars,
+            left,
+            right,
         }
-        rhos.push(rho);
     }
-    rhos
+}
+
+/// Returns the scalars of the points of a batch in the left and right sums of
+/// its check, in the order of [`arrange_batch`].
+fn weigh_points(
+    prepared: &[PreparedVerification],
+    rhos: &[BlsScalar],
+) -> [Vec<BlsScalar>; 2] {
+    let left = prepared
+        .iter()
+        .zip(rhos)
+        .flat_map(|(proof, rho)| [*rho, rho * proof.u_challenge])
+        .collect();
+    let mut right =
+        vec![BlsScalar::zero(); DYNAMIC_POINT_COUNT * prepared.len()];
+    arrange_batch(&mut right, |i| {
+        prepared[i].dynamic_scalars.map(|scalar| rhos[i] * scalar)
+    });
+    [left, right]
 }
 
 struct BatchEntry<'a> {
@@ -713,143 +780,73 @@ impl<'a> BatchVerifier<'a> {
             entry
                 .verifier
                 .append_context_to_batch_transcript(&mut batch_transcript);
-            entry
-                .proof
-                .append_to_batch_transcript(&mut batch_transcript);
-            batch_transcript
-                .append_u64(b"pi-len", entry.public_inputs.len() as u64);
-            for scalar in entry.public_inputs {
-                batch_transcript.append_scalar(b"pi", scalar);
-            }
         }
-        let rhos =
-            sample_batch_randomizers(&mut batch_transcript, self.entries.len());
 
-        let prepare_entry = |entry: &BatchEntry<'a>| {
+        let prepared = prepare_all(&self.entries, |entry| {
             entry.verifier.prepare_one(
                 entry.proof,
                 entry.public_inputs,
                 entry.version,
             )
-        };
+        })?;
+        let rhos = sample_batch_randomizers(&mut batch_transcript, &prepared);
 
-        #[cfg(feature = "std")]
-        let prepared: Vec<PreparedVerification> =
-            if self.entries.len() >= 4 && rayon::current_num_threads() > 1 {
-                use rayon::prelude::*;
-
-                self.entries
-                    .par_iter()
-                    .with_min_len(2)
-                    .map(prepare_entry)
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                self.entries
-                    .iter()
-                    .map(prepare_entry)
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-
-        #[cfg(not(feature = "std"))]
-        let prepared: Vec<PreparedVerification> = self
-            .entries
-            .iter()
-            .map(prepare_entry)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut vk_groups: Vec<(
-            &'a VerifierKey,
-            &'a [G1Affine; STATIC_POINT_COUNT],
-            [BlsScalar; VK_STATIC_COUNT],
-        )> = Vec::new();
-        let mut g_scalar = BlsScalar::zero();
-
-        let mut left_pts = Vec::with_capacity(2 * self.entries.len());
-        let mut left_scs = Vec::with_capacity(2 * self.entries.len());
-        let mut right_pts = Vec::with_capacity(
-            STATIC_POINT_COUNT + DYNAMIC_POINT_COUNT * self.entries.len(),
-        );
-        let mut right_scs = Vec::with_capacity(
-            STATIC_POINT_COUNT + DYNAMIC_POINT_COUNT * self.entries.len(),
-        );
-
-        for ((entry, prep), &rho) in
-            self.entries.iter().zip(prepared.iter()).zip(rhos.iter())
-        {
-            let group_idx = if let Some(idx) = vk_groups
+        let mut points = batch_points(
+            &self
+                .entries
                 .iter()
-                .position(|(vk, _, _)| **vk == entry.verifier.verifier_key)
-            {
-                idx
-            } else {
-                vk_groups.push((
-                    &entry.verifier.verifier_key,
-                    &entry.verifier.static_points,
-                    [BlsScalar::zero(); VK_STATIC_COUNT],
-                ));
-                vk_groups.len() - 1
-            };
+                .map(|entry| entry.proof)
+                .collect::<Vec<_>>(),
+        );
+        let [left, mut right] = weigh_points(&prepared, &rhos);
 
-            let group_scalars = &mut vk_groups[group_idx].2;
-            if rho == BlsScalar::one() {
-                for (dst, src) in group_scalars
-                    .iter_mut()
-                    .zip(prep.static_scalars[..VK_STATIC_COUNT].iter())
-                {
-                    *dst += *src;
-                }
-                g_scalar += prep.static_scalars[VK_STATIC_COUNT];
-                left_pts.push(prep.w_z);
-                left_scs.push(BlsScalar::one());
-                left_pts.push(prep.w_zw);
-                left_scs.push(prep.u_challenge);
-                right_pts.extend_from_slice(&prep.dynamic_points);
-                right_scs.extend_from_slice(&prep.dynamic_scalars);
-            } else {
-                for (dst, src) in group_scalars
-                    .iter_mut()
-                    .zip(prep.static_scalars[..VK_STATIC_COUNT].iter())
-                {
-                    *dst += rho * *src;
-                }
-                g_scalar += rho * prep.static_scalars[VK_STATIC_COUNT];
-                left_pts.push(prep.w_z);
-                left_scs.push(rho);
-                left_pts.push(prep.w_zw);
-                left_scs.push(rho * prep.u_challenge);
-                right_pts.extend_from_slice(&prep.dynamic_points);
-                for sc in &prep.dynamic_scalars {
-                    right_scs.push(rho * *sc);
-                }
+        // Proofs of the same circuit share their static points, and all proofs
+        // the last one, the generator of the opening key.
+        let mut groups: Vec<(&'a Verifier, [BlsScalar; VK_STATIC_COUNT])> =
+            Vec::new();
+        let mut g_scalar = BlsScalar::zero();
+        for ((entry, proof), rho) in
+            self.entries.iter().zip(&prepared).zip(&rhos)
+        {
+            let key = &entry.verifier.verifier_key;
+            let group = groups
+                .iter()
+                .position(|(verifier, _)| verifier.verifier_key == *key)
+                .unwrap_or_else(|| {
+                    let scalars = [BlsScalar::zero(); VK_STATIC_COUNT];
+                    groups.push((entry.verifier, scalars));
+                    groups.len() - 1
+                });
+            let [scalars @ .., g] = &proof.static_scalars;
+            for (sum, scalar) in groups[group].1.iter_mut().zip(scalars) {
+                *sum += rho * scalar;
             }
+            g_scalar += rho * g;
         }
-
-        for (_, static_pts, scalars) in &vk_groups {
-            right_pts.extend_from_slice(&static_pts[..VK_STATIC_COUNT]);
-            right_scs.extend_from_slice(scalars);
+        for (verifier, scalars) in &groups {
+            points
+                .extend_from_slice(&verifier.static_points[..VK_STATIC_COUNT]);
+            right.extend_from_slice(scalars);
         }
-        right_pts.push(opening_key.g);
-        right_scs.push(g_scalar);
+        points.push(opening_key.g);
+        right.push(g_scalar);
 
         #[cfg(feature = "blst-backend")]
         {
-            if !crate::blst_backend::verify_batch_pipelined_blst(
-                &left_pts,
-                &left_scs,
-                &right_pts,
-                &right_scs,
+            let is_valid = crate::blst_backend::verify_batch_pipelined_blst(
+                &points,
+                &left,
+                &right,
                 None,
                 &opening_key.blst_lines_x_h,
                 &opening_key.blst_lines_h,
-            ) {
-                return Err(Error::ProofVerificationError);
-            }
-            Ok(())
+            );
+            is_valid.then_some(()).ok_or(Error::ProofVerificationError)
         }
         #[cfg(not(feature = "blst-backend"))]
         {
-            let left = -msm_public_variable_base(&left_pts, &left_scs);
-            let right = msm_public_variable_base(&right_pts, &right_scs);
+            let left = -msm_public_variable_base(&points[..left.len()], &left);
+            let right = msm_public_variable_base(&points, &right);
             Proof::verify_pairing(opening_key, left, right)
         }
     }
@@ -1119,8 +1116,7 @@ mod tests {
     fn batch_verification_rejects_cancelling_invalid_proofs() {
         // Construct two invalid proofs whose individual pairing defects cancel
         // if summed with equal weights (P1 = valid + delta*G, P2 = valid -
-        // delta*G). Independent Fiat-Shamir randomizers must still
-        // reject the pair.
+        // delta*G). The Fiat-Shamir randomizers must still reject the pair.
         use dusk_bls12_381::G1Projective;
 
         let mut rng = StdRng::seed_from_u64(0xca0c_e101);
@@ -1161,16 +1157,45 @@ mod tests {
     }
 
     #[test]
-    fn batch_transcript_binds_every_proof_field() {
+    fn batch_randomizers_bind_every_proof_field_and_public_input() {
         use dusk_bls12_381::G1Projective;
 
+        let mut rng = StdRng::seed_from_u64(0xb17d);
+        let pp = PublicParameters::setup(1 << 5, &mut rng).expect("setup");
+        let (_, verifier) =
+            Compiler::compile::<PublicInputCircuit>(&pp, b"binding")
+                .expect("compile");
+
         let base = Proof::default();
-        let challenge_for = |proof: &Proof| {
-            let mut t = Transcript::new(b"field-binding-test");
-            proof.append_to_batch_transcript(&mut t);
-            t.challenge_scalar(b"out")
+        let base_inputs = [BlsScalar::from(7u64), BlsScalar::from(11u64)];
+        // The weight of the second proof in a batch of two, with the given
+        // proof as the first and as the second one.
+        let randomizers = |proof: &Proof, inputs: &[BlsScalar]| {
+            [PlonkVersion::V1, PlonkVersion::V2, PlonkVersion::V3].map(
+                |version| {
+                    let prepare = |proof: &Proof, inputs: &[BlsScalar]| {
+                        verifier
+                            .prepare_one(proof, inputs, version)
+                            .expect("prepare")
+                    };
+                    let weight = |batch: [PreparedVerification; 2]| {
+                        let mut transcript = Transcript::new(b"binding-test");
+                        sample_batch_randomizers(&mut transcript, &batch)[1]
+                    };
+                    let given = || prepare(proof, inputs);
+                    let other = || prepare(&base, &base_inputs);
+                    [weight([given(), other()]), weight([other(), given()])]
+                },
+            )
         };
-        let baseline = challenge_for(&base);
+        let baseline = randomizers(&base, &base_inputs);
+        let assert_bound = |name: &str, changed: [[BlsScalar; 2]; 3]| {
+            for (changed, baseline) in
+                changed.as_flattened().iter().zip(baseline.as_flattened())
+            {
+                assert_ne!(changed, baseline, "{name} is not bound");
+            }
+        };
         let g = Commitment(G1Affine::from(G1Projective::generator()));
         let one = BlsScalar::one();
 
@@ -1219,11 +1244,12 @@ mod tests {
 
         assert_eq!(mutated_proofs.len(), 26);
         for (name, mutated) in mutated_proofs {
-            assert_ne!(
-                challenge_for(&mutated),
-                baseline,
-                "batch transcript did not bind proof field {name}"
-            );
+            assert_bound(name, randomizers(&mutated, &base_inputs));
+        }
+        for i in 0..base_inputs.len() {
+            let mut inputs = base_inputs;
+            inputs[i] += one;
+            assert_bound("public input", randomizers(&base, &inputs));
         }
     }
 }

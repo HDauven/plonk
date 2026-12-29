@@ -809,15 +809,15 @@ pub(crate) fn verify_single_pipelined_blst(
     }
 }
 
-/// Compute the batched verifier pairing check in one pipelined pass: the
-/// smaller `left` MSM (`2*B` points) immediately computes `ml1(neg_left, x_h)`
-/// concurrently while the larger `right` MSM (`11*B` points) finishes!
-#[allow(clippy::too_many_arguments)]
+/// Checks the pairing equation of a batch, given its points and their scalars
+/// in both of its G1 sums. The left one only covers the first points, and
+/// `static_part` belongs to the right one.
+///
+/// The Miller loop of the smaller left sum runs beside the larger right one.
 pub(crate) fn verify_batch_pipelined_blst(
-    left_pts: &[G1Affine],
-    left_scs: &[BlsScalar],
-    right_pts: &[G1Affine],
-    right_scs: &[BlsScalar],
+    points: &[G1Affine],
+    left: &[BlsScalar],
+    right: &[BlsScalar],
     static_part: Option<(
         &BlstStaticVerifierTable,
         &[BlsScalar; STATIC_POINT_COUNT],
@@ -825,64 +825,66 @@ pub(crate) fn verify_batch_pipelined_blst(
     lines_x_h: &[blst_fp6; 68],
     lines_h: &[blst_fp6; 68],
 ) -> bool {
-    let compute_neg_left_and_ml1 = || -> (bool, blst_fp12) {
-        let neg_left_proj = msm_variable_base_proj(left_pts, left_scs);
-        let mut neg_left_aff = blst_p1_affine::default();
-        let mut ml1 = blst_fp12::default();
-        // SAFETY: valid Jacobian/affine and precomputed 68-line pointers.
-        let left_inf = unsafe {
-            blst_p1_to_affine(&mut neg_left_aff, &neg_left_proj);
-            let is_inf = blst_p1_affine_is_inf(&neg_left_aff);
-            if !is_inf {
-                blst_miller_loop_lines(
-                    &mut ml1,
-                    lines_x_h.as_ptr(),
-                    &neg_left_aff,
-                );
-            }
-            is_inf
-        };
-        (left_inf, ml1)
-    };
+    let static_sum = || static_part.map(|(tbl, scs)| tbl.eval_serial(scs));
 
-    let ((left_inf, ml1), right_proj) = if rayon::current_num_threads() > 1 {
-        let ((l, s_opt), mut r) = rayon::join(
-            || {
-                rayon::join(compute_neg_left_and_ml1, || {
-                    static_part.map(|(tbl, scs)| tbl.eval_serial(scs))
-                })
-            },
-            || msm_variable_base_proj(right_pts, right_scs),
-        );
-        if let Some(s) = s_opt {
-            p1_add(&mut r, &s);
-        }
-        (l, r)
+    let left_loop = || {
+        let left = msm_variable_base_proj(&points[..left.len()], left);
+        miller_loop(&left, lines_x_h)
+    };
+    let right_sum = || msm_variable_base_proj(points, right);
+    let (left, right) = if rayon::current_num_threads() > 1 {
+        let ((left, static_sum), right) =
+            rayon::join(|| rayon::join(left_loop, static_sum), right_sum);
+        (left, right_miller_loop(right, static_sum, lines_h))
     } else {
-        let l = compute_neg_left_and_ml1();
-        let mut r = msm_variable_base_proj(right_pts, right_scs);
-        if let Some((tbl, scs)) = static_part {
-            let s = tbl.eval_serial(scs);
-            p1_add(&mut r, &s);
-        }
-        (l, r)
+        let left = left_loop();
+        (left, right_miller_loop(right_sum(), static_sum(), lines_h))
     };
+    pairings_are_equal(left, right)
+}
 
-    let mut right_aff = blst_p1_affine::default();
-    // SAFETY: valid Jacobian/affine pointers.
-    let right_inf = unsafe {
-        blst_p1_to_affine(&mut right_aff, &right_proj);
-        blst_p1_affine_is_inf(&right_aff)
-    };
-    if left_inf || right_inf {
-        return left_inf && right_inf;
+fn right_miller_loop(
+    mut right: blst_p1,
+    static_sum: Option<blst_p1>,
+    lines_h: &[blst_fp6; 68],
+) -> Option<blst_fp12> {
+    if let Some(static_sum) = static_sum {
+        let sum = &raw mut right;
+        // SAFETY: valid Jacobian points, and `blst` allows the output to alias
+        // an input.
+        unsafe { blst_p1_add_or_double(sum, sum, &static_sum) };
     }
+    miller_loop(&right, lines_h)
+}
 
-    let mut ml2 = blst_fp12::default();
-    // SAFETY: valid precomputed 68-line table, non-identity `right_aff`, and
-    // valid `ml1`/`ml2` Miller loop outputs.
+/// Returns the Miller loop of a point with precomputed lines, or `None` for the
+/// identity, whose pairing is 1.
+fn miller_loop(point: &blst_p1, lines: &[blst_fp6; 68]) -> Option<blst_fp12> {
+    let mut affine = blst_p1_affine::default();
+    let mut result = blst_fp12::default();
+    // SAFETY: valid pointers, a table of 68 lines, and a finite point.
     unsafe {
-        blst_miller_loop_lines(&mut ml2, lines_h.as_ptr(), &right_aff);
-        blst_fp12_finalverify(&ml1, &ml2)
+        blst_p1_to_affine(&mut affine, point);
+        if blst_p1_affine_is_inf(&affine) {
+            return None;
+        }
+        blst_miller_loop_lines(&mut result, lines.as_ptr(), &affine);
+    }
+    Some(result)
+}
+
+/// Returns `true` if the pairings with these Miller loops are equal.
+fn pairings_are_equal(
+    left: Option<blst_fp12>,
+    right: Option<blst_fp12>,
+) -> bool {
+    match (left, right) {
+        // SAFETY: valid Miller loop outputs.
+        (Some(left), Some(right)) => unsafe {
+            blst_fp12_finalverify(&left, &right)
+        },
+        (None, None) => true,
+        // The pairing of a finite point with these lines is not 1.
+        _ => false,
     }
 }

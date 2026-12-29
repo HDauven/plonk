@@ -377,11 +377,13 @@ fn blst_pipelined_verify_matches_split() {
         &lines_x_h,
         &lines_h,
     ));
+    // The points of the left sum come first.
+    let batch_pts = [&[w_z, w_zw], &dyn_pts[..]].concat();
+    let batch_scs = |scs: &[BlsScalar]| [&[BlsScalar::zero(); 2], scs].concat();
     assert!(verify_batch_pipelined_blst(
-        &[w_z, w_zw],
+        &batch_pts,
         &[BlsScalar::one(), u],
-        &dyn_pts,
-        &dyn_scs,
+        &batch_scs(&dyn_scs),
         Some((&static_tbl, &static_scs)),
         &lines_x_h,
         &lines_h,
@@ -402,10 +404,9 @@ fn blst_pipelined_verify_matches_split() {
         &lines_h,
     ));
     assert!(!verify_batch_pipelined_blst(
-        &[w_z, w_zw],
+        &batch_pts,
         &[BlsScalar::one(), u],
-        &dyn_pts,
-        &bad_dyn_scs,
+        &batch_scs(&bad_dyn_scs),
         Some((&static_tbl, &static_scs)),
         &lines_x_h,
         &lines_h,
@@ -440,7 +441,6 @@ fn blst_pipelined_verify_matches_split() {
         &[],
         &[],
         &[],
-        &[],
         None,
         &lines_x_h,
         &lines_h,
@@ -448,8 +448,7 @@ fn blst_pipelined_verify_matches_split() {
     assert!(!verify_batch_pipelined_blst(
         &[w_z],
         &[BlsScalar::one()],
-        &[],
-        &[],
+        &[BlsScalar::zero()],
         None,
         &lines_x_h,
         &lines_h,

@@ -258,15 +258,12 @@ pub(crate) mod alloc {
     #[cfg(feature = "std")]
     use rayon::prelude::*;
 
-    /// Scalar weights and dynamic proof commitments produced by replaying a
-    /// proof's Fiat-Shamir transcript. Shared by single-proof and batched
-    /// verification.
+    /// Scalar weights produced by replaying a proof's Fiat-Shamir transcript.
+    /// Shared by single-proof and batched verification.
     pub(crate) struct PreparedVerification {
         pub(crate) static_scalars: [BlsScalar; STATIC_POINT_COUNT],
-        pub(crate) dynamic_points: [G1Affine; DYNAMIC_POINT_COUNT],
+        /// For the points of [`Proof::commitments`].
         pub(crate) dynamic_scalars: [BlsScalar; DYNAMIC_POINT_COUNT],
-        pub(crate) w_z: G1Affine,
-        pub(crate) w_zw: G1Affine,
         pub(crate) u_challenge: BlsScalar,
     }
 
@@ -293,76 +290,26 @@ pub(crate) mod alloc {
     type RefCheck = ();
 
     impl Proof {
-        /// Absorbs every proof commitment and evaluation into a batch
-        /// verification transcript.
-        pub(crate) fn append_to_batch_transcript(
-            &self,
-            transcript: &mut Transcript,
-        ) {
-            let Self {
-                a_comm,
-                b_comm,
-                c_comm,
-                d_comm,
-                z_comm,
-                t_low_comm,
-                t_mid_comm,
-                t_high_comm,
-                t_fourth_comm,
-                w_z_chall_comm,
-                w_z_chall_w_comm,
-                evaluations,
-            } = self;
-
-            transcript.append_commitment(b"a_comm", a_comm);
-            transcript.append_commitment(b"b_comm", b_comm);
-            transcript.append_commitment(b"c_comm", c_comm);
-            transcript.append_commitment(b"d_comm", d_comm);
-            transcript.append_commitment(b"z_comm", z_comm);
-            transcript.append_commitment(b"t_low_comm", t_low_comm);
-            transcript.append_commitment(b"t_mid_comm", t_mid_comm);
-            transcript.append_commitment(b"t_high_comm", t_high_comm);
-            transcript.append_commitment(b"t_fourth_comm", t_fourth_comm);
-            transcript.append_commitment(b"w_z_chall_comm", w_z_chall_comm);
-            transcript.append_commitment(b"w_z_chall_w_comm", w_z_chall_w_comm);
-
-            let ProofEvaluations {
-                a_eval,
-                b_eval,
-                c_eval,
-                d_eval,
-                a_w_eval,
-                b_w_eval,
-                d_w_eval,
-                q_arith_eval,
-                q_c_eval,
-                q_l_eval,
-                q_r_eval,
-                s_sigma_1_eval,
-                s_sigma_2_eval,
-                s_sigma_3_eval,
-                z_eval,
-            } = evaluations;
-
-            transcript.append_scalar(b"a_eval", a_eval);
-            transcript.append_scalar(b"b_eval", b_eval);
-            transcript.append_scalar(b"c_eval", c_eval);
-            transcript.append_scalar(b"d_eval", d_eval);
-            transcript.append_scalar(b"a_w_eval", a_w_eval);
-            transcript.append_scalar(b"b_w_eval", b_w_eval);
-            transcript.append_scalar(b"d_w_eval", d_w_eval);
-            transcript.append_scalar(b"q_arith_eval", q_arith_eval);
-            transcript.append_scalar(b"q_c_eval", q_c_eval);
-            transcript.append_scalar(b"q_l_eval", q_l_eval);
-            transcript.append_scalar(b"q_r_eval", q_r_eval);
-            transcript.append_scalar(b"s_sigma_1_eval", s_sigma_1_eval);
-            transcript.append_scalar(b"s_sigma_2_eval", s_sigma_2_eval);
-            transcript.append_scalar(b"s_sigma_3_eval", s_sigma_3_eval);
-            transcript.append_scalar(b"z_eval", z_eval);
+        /// The points of all commitments, in the order of the encoding. The
+        /// last two are those of the openings.
+        pub(crate) fn commitments(&self) -> [G1Affine; DYNAMIC_POINT_COUNT] {
+            [
+                self.a_comm.0,
+                self.b_comm.0,
+                self.c_comm.0,
+                self.d_comm.0,
+                self.z_comm.0,
+                self.t_low_comm.0,
+                self.t_mid_comm.0,
+                self.t_high_comm.0,
+                self.t_fourth_comm.0,
+                self.w_z_chall_comm.0,
+                self.w_z_chall_w_comm.0,
+            ]
         }
 
         /// Replay the proof's Fiat-Shamir transcript and return its scalar
-        /// weights and dynamic commitments for batched verification.
+        /// weights for batched verification.
         pub(crate) fn prepare_verification(
             &self,
             transcript: &mut Transcript,
@@ -620,19 +567,6 @@ pub(crate) mod alloc {
                 static_scalars[2] += f_scalars[10]; // q_r
             }
 
-            let dynamic_points = [
-                self.a_comm.0,
-                self.b_comm.0,
-                self.c_comm.0,
-                self.d_comm.0,
-                self.z_comm.0,
-                self.t_low_comm.0,
-                self.t_mid_comm.0,
-                self.t_high_comm.0,
-                self.t_fourth_comm.0,
-                self.w_z_chall_comm.0,
-                self.w_z_chall_w_comm.0,
-            ];
             let dynamic_scalars = [
                 f_scalars[0],
                 f_scalars[1],
@@ -649,10 +583,7 @@ pub(crate) mod alloc {
 
             let prepared = PreparedVerification {
                 static_scalars,
-                dynamic_points,
                 dynamic_scalars,
-                w_z: self.w_z_chall_comm.0,
-                w_zw: self.w_z_chall_w_comm.0,
                 u_challenge,
             };
 
@@ -752,6 +683,7 @@ pub(crate) mod alloc {
                 pub_inputs,
                 bind_selectors,
             )?;
+            let points = self.commitments();
 
             #[cfg(feature = "blst-backend")]
             {
@@ -765,10 +697,10 @@ pub(crate) mod alloc {
                             static_points,
                             static_tables,
                             &prepared.static_scalars,
-                            &prepared.dynamic_points,
+                            &points,
                             &prepared.dynamic_scalars,
-                            &prepared.w_z,
-                            &prepared.w_zw,
+                            &points[DYNAMIC_POINT_COUNT - 2],
+                            &points[DYNAMIC_POINT_COUNT - 1],
                             &prepared.u_challenge,
                         );
                     let ref_data = _ref_data;
@@ -822,10 +754,10 @@ pub(crate) mod alloc {
                 if !crate::blst_backend::verify_single_pipelined_blst(
                     &static_tables.blst,
                     &prepared.static_scalars,
-                    &prepared.dynamic_points,
+                    &points,
                     &prepared.dynamic_scalars,
-                    &prepared.w_z,
-                    &prepared.w_zw,
+                    &points[DYNAMIC_POINT_COUNT - 2],
+                    &points[DYNAMIC_POINT_COUNT - 1],
                     &prepared.u_challenge,
                     &opening_key.blst_lines_x_h,
                     &opening_key.blst_lines_h,
@@ -841,10 +773,10 @@ pub(crate) mod alloc {
                     static_points,
                     static_tables,
                     &prepared.static_scalars,
-                    &prepared.dynamic_points,
+                    &points,
                     &prepared.dynamic_scalars,
-                    &prepared.w_z,
-                    &prepared.w_zw,
+                    &points[DYNAMIC_POINT_COUNT - 2],
+                    &points[DYNAMIC_POINT_COUNT - 1],
                     &prepared.u_challenge,
                 );
 
