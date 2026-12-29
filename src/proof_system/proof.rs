@@ -231,6 +231,29 @@ impl Proof {
             })?;
         Self::from_bytes(exact)
     }
+
+    /// Decodes a batch of serialized [`Proof`]s (each exactly [`Proof::SIZE`]
+    /// bytes), validating all 11 compressed BLS12-381 G1 commitments (including
+    /// prime-order subgroup checks) and all 15 field evaluations per proof.
+    #[cfg(feature = "alloc")]
+    pub fn from_bytes_batch(
+        proofs: &[[u8; Self::SIZE]],
+    ) -> Result<::alloc::vec::Vec<Self>, dusk_bytes::Error> {
+        if proofs.is_empty() {
+            return Ok(::alloc::vec::Vec::new());
+        }
+
+        #[cfg(feature = "std")]
+        {
+            use rayon::prelude::*;
+
+            if proofs.len() >= 4 && rayon::current_num_threads() > 1 {
+                return proofs.par_iter().map(Self::from_bytes).collect();
+            }
+        }
+
+        proofs.iter().map(Self::from_bytes).collect()
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -268,6 +291,10 @@ pub(crate) mod alloc {
         pub(crate) u_challenge: BlsScalar,
     }
 
+    /// The commitments of a proof, as its encoding starts with them.
+    pub(crate) type EncodedCommitments =
+        [[u8; Commitment::SIZE]; DYNAMIC_POINT_COUNT];
+
     #[cfg(test)]
     struct ReferenceCheckData {
         alpha: BlsScalar,
@@ -290,6 +317,281 @@ pub(crate) mod alloc {
     #[cfg(not(test))]
     type RefCheck = ();
 
+    /// Replays the Fiat-Shamir transcript of a proof and returns the weights of
+    /// all points in its check.
+    ///
+    /// The commitments are taken from the encoding. An encoding that decodes to
+    /// a point is the only one of that point, so the transcript is the same as
+    /// with the encodings of the decoded points.
+    pub(crate) fn prepare_verification(
+        commitments: &EncodedCommitments,
+        evaluations: &ProofEvaluations,
+        transcript: &mut Transcript,
+        domain: &EvaluationDomain,
+        public_input_roots: &[BlsScalar],
+        pub_inputs: &[BlsScalar],
+        bind_selectors: bool,
+    ) -> Result<PreparedVerification, Error> {
+        prepare_with_ref(
+            commitments,
+            evaluations,
+            transcript,
+            domain,
+            public_input_roots,
+            pub_inputs,
+            bind_selectors,
+        )
+        .map(|(prepared, _)| prepared)
+    }
+
+    #[allow(non_snake_case)]
+    fn prepare_with_ref(
+        commitments: &EncodedCommitments,
+        evaluations: &ProofEvaluations,
+        transcript: &mut Transcript,
+        domain: &EvaluationDomain,
+        public_input_roots: &[BlsScalar],
+        pub_inputs: &[BlsScalar],
+        bind_selectors: bool,
+    ) -> Result<(PreparedVerification, RefCheck), Error> {
+        // Subgroup checks are done when the proof is deserialized.
+        let [
+            a_comm,
+            b_comm,
+            c_comm,
+            d_comm,
+            z_comm,
+            t_low_comm,
+            t_mid_comm,
+            t_high_comm,
+            t_fourth_comm,
+            w_z_chall_comm,
+            w_z_chall_w_comm,
+        ] = commitments;
+
+        transcript.append_message(b"a_comm", a_comm);
+        transcript.append_message(b"b_comm", b_comm);
+        transcript.append_message(b"c_comm", c_comm);
+        transcript.append_message(b"d_comm", d_comm);
+
+        let beta = transcript.challenge_scalar(b"beta");
+        transcript.append_scalar(b"beta", &beta);
+        let gamma = transcript.challenge_scalar(b"gamma");
+
+        transcript.append_message(b"z_comm", z_comm);
+
+        let alpha = transcript.challenge_scalar(b"alpha");
+        let range_sep_challenge =
+            transcript.challenge_scalar(b"range separation challenge");
+        let logic_sep_challenge =
+            transcript.challenge_scalar(b"logic separation challenge");
+        let fixed_base_sep_challenge =
+            transcript.challenge_scalar(b"fixed base separation challenge");
+        let var_base_sep_challenge =
+            transcript.challenge_scalar(b"variable base separation challenge");
+
+        transcript.append_message(b"t_low_comm", t_low_comm);
+        transcript.append_message(b"t_mid_comm", t_mid_comm);
+        transcript.append_message(b"t_high_comm", t_high_comm);
+        transcript.append_message(b"t_fourth_comm", t_fourth_comm);
+
+        let z_challenge = transcript.challenge_scalar(b"z_challenge");
+
+        transcript.append_scalar(b"a_eval", &evaluations.a_eval);
+        transcript.append_scalar(b"b_eval", &evaluations.b_eval);
+        transcript.append_scalar(b"c_eval", &evaluations.c_eval);
+        transcript.append_scalar(b"d_eval", &evaluations.d_eval);
+
+        transcript
+            .append_scalar(b"s_sigma_1_eval", &evaluations.s_sigma_1_eval);
+        transcript
+            .append_scalar(b"s_sigma_2_eval", &evaluations.s_sigma_2_eval);
+        transcript
+            .append_scalar(b"s_sigma_3_eval", &evaluations.s_sigma_3_eval);
+
+        transcript.append_scalar(b"z_eval", &evaluations.z_eval);
+
+        transcript.append_scalar(b"a_w_eval", &evaluations.a_w_eval);
+        transcript.append_scalar(b"b_w_eval", &evaluations.b_w_eval);
+        transcript.append_scalar(b"d_w_eval", &evaluations.d_w_eval);
+        transcript.append_scalar(b"q_arith_eval", &evaluations.q_arith_eval);
+        transcript.append_scalar(b"q_c_eval", &evaluations.q_c_eval);
+        transcript.append_scalar(b"q_l_eval", &evaluations.q_l_eval);
+        transcript.append_scalar(b"q_r_eval", &evaluations.q_r_eval);
+
+        let v_challenge = transcript.challenge_scalar(b"v_challenge");
+        let v_w_challenge = transcript.challenge_scalar(b"v_w_challenge");
+
+        transcript.append_message(b"w_z_chall_comm", w_z_chall_comm);
+        transcript.append_message(b"w_z_chall_w_comm", w_z_chall_w_comm);
+
+        let u_challenge = transcript.challenge_scalar(b"u_challenge");
+
+        let z_h_eval = domain.evaluate_vanishing_polynomial(&z_challenge);
+
+        let (l1_eval, pi_eval) = compute_lagrange_and_barycentric_evaluations(
+            public_input_roots,
+            pub_inputs,
+            &z_challenge,
+            &z_h_eval,
+            domain,
+        )?;
+
+        let r_0_eval = evaluations.linearization_constant(
+            &l1_eval, &pi_eval, &alpha, &beta, &gamma,
+        );
+
+        let v_deg = if bind_selectors {
+            V_MAX_DEGREE
+        } else {
+            V_MAX_DEGREE_LEGACY
+        };
+
+        let mut f_scalars = [BlsScalar::zero(); V_MAX_DEGREE];
+        f_scalars[0] = v_challenge;
+        for i in 1..v_deg {
+            f_scalars[i] = f_scalars[i - 1] * v_challenge;
+        }
+
+        let u_vw = v_w_challenge * u_challenge;
+        let u_vw2 = u_vw * v_w_challenge;
+        let u_vw3 = u_vw2 * v_w_challenge;
+
+        let mut E_scalar = evaluations.a_eval * f_scalars[0]
+            + evaluations.b_eval * f_scalars[1]
+            + evaluations.c_eval * f_scalars[2]
+            + evaluations.d_eval * f_scalars[3]
+            + evaluations.s_sigma_1_eval * f_scalars[4]
+            + evaluations.s_sigma_2_eval * f_scalars[5]
+            + evaluations.s_sigma_3_eval * f_scalars[6]
+            + evaluations.a_w_eval * u_vw
+            + evaluations.b_w_eval * u_vw2
+            + evaluations.d_w_eval * u_vw3
+            - r_0_eval
+            + (u_challenge * evaluations.z_eval);
+
+        if bind_selectors {
+            E_scalar += evaluations.q_arith_eval * f_scalars[7]
+                + evaluations.q_c_eval * f_scalars[8]
+                + evaluations.q_l_eval * f_scalars[9]
+                + evaluations.q_r_eval * f_scalars[10];
+        }
+
+        // Group shifted wire coefficients onto [a]_1, [b]_1, [d]_1.
+        f_scalars[0] += u_vw;
+        f_scalars[1] += u_vw2;
+        f_scalars[3] += u_vw3;
+
+        let arith =
+            arithmetic::VerifierKey::linearization_scalars(evaluations);
+        let range_scalar = range::VerifierKey::linearization_scalar(
+            &range_sep_challenge,
+            evaluations,
+        );
+        let logic_scalar = logic::VerifierKey::linearization_scalar(
+            &logic_sep_challenge,
+            evaluations,
+        );
+        let fixed_base_scalar =
+            ecc::scalar_mul::fixed_base::VerifierKey::linearization_scalar(
+                &fixed_base_sep_challenge,
+                evaluations,
+            );
+        let var_base_scalar =
+            ecc::curve_addition::VerifierKey::linearization_scalar(
+                &var_base_sep_challenge,
+                evaluations,
+            );
+        let (perm_z_scalar, perm_s_sigma_4_scalar) =
+            permutation::VerifierKey::linearization_scalars(
+                evaluations,
+                &z_challenge,
+                &u_challenge,
+                (&alpha, &beta, &gamma),
+                &l1_eval,
+            );
+
+        let z_h_eval_neg = -z_h_eval;
+        let z_pow_n = z_h_eval + BlsScalar::one();
+        let z_n = z_pow_n * z_h_eval_neg;
+        let z_two_n = z_pow_n.square() * z_h_eval_neg;
+        let z_three_n = z_two_n * z_pow_n;
+        let shifted_witness_scalar =
+            u_challenge * z_challenge * domain.group_gen;
+
+        // Static slot order matches `VerifierKey::static_points`:
+        // [q_m, q_l, q_r, q_o, q_f, q_c, q_arith, q_range, q_logic,
+        //  q_fixed_group_add, q_variable_group_add,
+        //  s_sigma_1, s_sigma_2, s_sigma_3, s_sigma_4, opening_key.g]
+        // Deduplicating q_l, q_r, q_c merges the arithmetic linearization
+        // terms with the selector-binding opening terms.
+        let mut static_scalars = [
+            arith[0],
+            arith[1],
+            arith[2],
+            arith[3],
+            arith[4],
+            arith[5],
+            BlsScalar::zero(),
+            range_scalar,
+            logic_scalar,
+            fixed_base_scalar,
+            var_base_scalar,
+            f_scalars[4],
+            f_scalars[5],
+            f_scalars[6],
+            perm_s_sigma_4_scalar,
+            -E_scalar,
+        ];
+        if bind_selectors {
+            static_scalars[6] = f_scalars[7]; // q_arith
+            static_scalars[5] += f_scalars[8]; // q_c
+            static_scalars[1] += f_scalars[9]; // q_l
+            static_scalars[2] += f_scalars[10]; // q_r
+        }
+
+        let dynamic_scalars = [
+            f_scalars[0],
+            f_scalars[1],
+            f_scalars[2],
+            f_scalars[3],
+            perm_z_scalar,
+            z_h_eval_neg,
+            z_n,
+            z_two_n,
+            z_three_n,
+            z_challenge,
+            shifted_witness_scalar,
+        ];
+
+        let prepared = PreparedVerification {
+            static_scalars,
+            dynamic_scalars,
+            u_challenge,
+        };
+
+        #[cfg(test)]
+        let ref_data = ReferenceCheckData {
+            alpha,
+            beta,
+            gamma,
+            range_sep_challenge,
+            logic_sep_challenge,
+            fixed_base_sep_challenge,
+            var_base_sep_challenge,
+            z_challenge,
+            u_challenge,
+            l1_eval,
+            e_scalar: E_scalar,
+            shifted_witness_scalar,
+            f_scalars: f_scalars[..v_deg].to_vec(),
+        };
+        #[cfg(not(test))]
+        let ref_data = ();
+
+        Ok((prepared, ref_data))
+    }
+
     impl Proof {
         /// The points of all commitments, in the order of the encoding. The
         /// last two are those of the openings.
@@ -309,6 +611,19 @@ pub(crate) mod alloc {
             ]
         }
 
+        /// Splits an encoded proof into its encoded commitments and encoded
+        /// evaluations.
+        #[cfg_attr(not(feature = "gpu-cuda"), allow(dead_code))]
+        pub(crate) fn split_encoding(
+            encoding: &[u8; Self::SIZE],
+        ) -> (&EncodedCommitments, &[u8]) {
+            let (commitments, _) = encoding.as_chunks();
+            let commitments: &EncodedCommitments = commitments
+                .first_chunk()
+                .expect("an encoding starts with all commitments");
+            (commitments, &encoding[size_of_val(commitments)..])
+        }
+
         /// Replay the proof's Fiat-Shamir transcript and return its scalar
         /// weights for batched verification.
         pub(crate) fn prepare_verification(
@@ -319,14 +634,15 @@ pub(crate) mod alloc {
             pub_inputs: &[BlsScalar],
             bind_selectors: bool,
         ) -> Result<PreparedVerification, Error> {
-            let (prepared, _) = self.prepare_with_ref(
+            prepare_verification(
+                &self.commitments().map(|point| point.to_bytes()),
+                &self.evaluations,
                 transcript,
                 domain,
                 public_input_roots,
                 pub_inputs,
                 bind_selectors,
-            )?;
-            Ok(prepared)
+            )
         }
 
         /// Execute the final 2-pair BLS12-381 pairing check shared by single
@@ -353,250 +669,6 @@ pub(crate) mod alloc {
             }
 
             Ok(())
-        }
-
-        #[allow(non_snake_case)]
-        fn prepare_with_ref(
-            &self,
-            transcript: &mut Transcript,
-            domain: &EvaluationDomain,
-            public_input_roots: &[BlsScalar],
-            pub_inputs: &[BlsScalar],
-            bind_selectors: bool,
-        ) -> Result<(PreparedVerification, RefCheck), Error> {
-            // Subgroup checks are done when the proof is deserialized.
-            transcript.append_commitment(b"a_comm", &self.a_comm);
-            transcript.append_commitment(b"b_comm", &self.b_comm);
-            transcript.append_commitment(b"c_comm", &self.c_comm);
-            transcript.append_commitment(b"d_comm", &self.d_comm);
-
-            let beta = transcript.challenge_scalar(b"beta");
-            transcript.append_scalar(b"beta", &beta);
-            let gamma = transcript.challenge_scalar(b"gamma");
-
-            transcript.append_commitment(b"z_comm", &self.z_comm);
-
-            let alpha = transcript.challenge_scalar(b"alpha");
-            let range_sep_challenge =
-                transcript.challenge_scalar(b"range separation challenge");
-            let logic_sep_challenge =
-                transcript.challenge_scalar(b"logic separation challenge");
-            let fixed_base_sep_challenge =
-                transcript.challenge_scalar(b"fixed base separation challenge");
-            let var_base_sep_challenge = transcript
-                .challenge_scalar(b"variable base separation challenge");
-
-            transcript.append_commitment(b"t_low_comm", &self.t_low_comm);
-            transcript.append_commitment(b"t_mid_comm", &self.t_mid_comm);
-            transcript.append_commitment(b"t_high_comm", &self.t_high_comm);
-            transcript.append_commitment(b"t_fourth_comm", &self.t_fourth_comm);
-
-            let z_challenge = transcript.challenge_scalar(b"z_challenge");
-
-            transcript.append_scalar(b"a_eval", &self.evaluations.a_eval);
-            transcript.append_scalar(b"b_eval", &self.evaluations.b_eval);
-            transcript.append_scalar(b"c_eval", &self.evaluations.c_eval);
-            transcript.append_scalar(b"d_eval", &self.evaluations.d_eval);
-
-            transcript.append_scalar(
-                b"s_sigma_1_eval",
-                &self.evaluations.s_sigma_1_eval,
-            );
-            transcript.append_scalar(
-                b"s_sigma_2_eval",
-                &self.evaluations.s_sigma_2_eval,
-            );
-            transcript.append_scalar(
-                b"s_sigma_3_eval",
-                &self.evaluations.s_sigma_3_eval,
-            );
-
-            transcript.append_scalar(b"z_eval", &self.evaluations.z_eval);
-
-            transcript.append_scalar(b"a_w_eval", &self.evaluations.a_w_eval);
-            transcript.append_scalar(b"b_w_eval", &self.evaluations.b_w_eval);
-            transcript.append_scalar(b"d_w_eval", &self.evaluations.d_w_eval);
-            transcript
-                .append_scalar(b"q_arith_eval", &self.evaluations.q_arith_eval);
-            transcript.append_scalar(b"q_c_eval", &self.evaluations.q_c_eval);
-            transcript.append_scalar(b"q_l_eval", &self.evaluations.q_l_eval);
-            transcript.append_scalar(b"q_r_eval", &self.evaluations.q_r_eval);
-
-            let v_challenge = transcript.challenge_scalar(b"v_challenge");
-            let v_w_challenge = transcript.challenge_scalar(b"v_w_challenge");
-
-            transcript
-                .append_commitment(b"w_z_chall_comm", &self.w_z_chall_comm);
-            transcript
-                .append_commitment(b"w_z_chall_w_comm", &self.w_z_chall_w_comm);
-
-            let u_challenge = transcript.challenge_scalar(b"u_challenge");
-
-            let z_h_eval = domain.evaluate_vanishing_polynomial(&z_challenge);
-
-            let (l1_eval, pi_eval) =
-                compute_lagrange_and_barycentric_evaluations(
-                    public_input_roots,
-                    pub_inputs,
-                    &z_challenge,
-                    &z_h_eval,
-                    domain,
-                )?;
-
-            let r_0_eval = self.evaluations.linearization_constant(
-                &l1_eval, &pi_eval, &alpha, &beta, &gamma,
-            );
-
-            let v_deg = if bind_selectors {
-                V_MAX_DEGREE
-            } else {
-                V_MAX_DEGREE_LEGACY
-            };
-
-            let mut f_scalars = [BlsScalar::zero(); V_MAX_DEGREE];
-            f_scalars[0] = v_challenge;
-            for i in 1..v_deg {
-                f_scalars[i] = f_scalars[i - 1] * v_challenge;
-            }
-
-            let u_vw = v_w_challenge * u_challenge;
-            let u_vw2 = u_vw * v_w_challenge;
-            let u_vw3 = u_vw2 * v_w_challenge;
-
-            let mut E_scalar = self.evaluations.a_eval * f_scalars[0]
-                + self.evaluations.b_eval * f_scalars[1]
-                + self.evaluations.c_eval * f_scalars[2]
-                + self.evaluations.d_eval * f_scalars[3]
-                + self.evaluations.s_sigma_1_eval * f_scalars[4]
-                + self.evaluations.s_sigma_2_eval * f_scalars[5]
-                + self.evaluations.s_sigma_3_eval * f_scalars[6]
-                + self.evaluations.a_w_eval * u_vw
-                + self.evaluations.b_w_eval * u_vw2
-                + self.evaluations.d_w_eval * u_vw3
-                - r_0_eval
-                + (u_challenge * self.evaluations.z_eval);
-
-            if bind_selectors {
-                E_scalar += self.evaluations.q_arith_eval * f_scalars[7]
-                    + self.evaluations.q_c_eval * f_scalars[8]
-                    + self.evaluations.q_l_eval * f_scalars[9]
-                    + self.evaluations.q_r_eval * f_scalars[10];
-            }
-
-            // Group shifted wire coefficients onto [a]_1, [b]_1, [d]_1.
-            f_scalars[0] += u_vw;
-            f_scalars[1] += u_vw2;
-            f_scalars[3] += u_vw3;
-
-            let arith = arithmetic::VerifierKey::linearization_scalars(
-                &self.evaluations,
-            );
-            let range_scalar = range::VerifierKey::linearization_scalar(
-                &range_sep_challenge,
-                &self.evaluations,
-            );
-            let logic_scalar = logic::VerifierKey::linearization_scalar(
-                &logic_sep_challenge,
-                &self.evaluations,
-            );
-            let fixed_base_scalar =
-                ecc::scalar_mul::fixed_base::VerifierKey::linearization_scalar(
-                    &fixed_base_sep_challenge,
-                    &self.evaluations,
-                );
-            let var_base_scalar =
-                ecc::curve_addition::VerifierKey::linearization_scalar(
-                    &var_base_sep_challenge,
-                    &self.evaluations,
-                );
-            let (perm_z_scalar, perm_s_sigma_4_scalar) =
-                permutation::VerifierKey::linearization_scalars(
-                    &self.evaluations,
-                    &z_challenge,
-                    &u_challenge,
-                    (&alpha, &beta, &gamma),
-                    &l1_eval,
-                );
-
-            let z_h_eval_neg = -z_h_eval;
-            let z_pow_n = z_h_eval + BlsScalar::one();
-            let z_n = z_pow_n * z_h_eval_neg;
-            let z_two_n = z_pow_n.square() * z_h_eval_neg;
-            let z_three_n = z_two_n * z_pow_n;
-            let shifted_witness_scalar =
-                u_challenge * z_challenge * domain.group_gen;
-
-            // Static slot order matches `VerifierKey::static_points`:
-            // [q_m, q_l, q_r, q_o, q_f, q_c, q_arith, q_range, q_logic,
-            //  q_fixed_group_add, q_variable_group_add,
-            //  s_sigma_1, s_sigma_2, s_sigma_3, s_sigma_4, opening_key.g]
-            // Deduplicating q_l, q_r, q_c merges the arithmetic linearization
-            // terms with the selector-binding opening terms.
-            let mut static_scalars = [
-                arith[0],
-                arith[1],
-                arith[2],
-                arith[3],
-                arith[4],
-                arith[5],
-                BlsScalar::zero(),
-                range_scalar,
-                logic_scalar,
-                fixed_base_scalar,
-                var_base_scalar,
-                f_scalars[4],
-                f_scalars[5],
-                f_scalars[6],
-                perm_s_sigma_4_scalar,
-                -E_scalar,
-            ];
-            if bind_selectors {
-                static_scalars[6] = f_scalars[7]; // q_arith
-                static_scalars[5] += f_scalars[8]; // q_c
-                static_scalars[1] += f_scalars[9]; // q_l
-                static_scalars[2] += f_scalars[10]; // q_r
-            }
-
-            let dynamic_scalars = [
-                f_scalars[0],
-                f_scalars[1],
-                f_scalars[2],
-                f_scalars[3],
-                perm_z_scalar,
-                z_h_eval_neg,
-                z_n,
-                z_two_n,
-                z_three_n,
-                z_challenge,
-                shifted_witness_scalar,
-            ];
-
-            let prepared = PreparedVerification {
-                static_scalars,
-                dynamic_scalars,
-                u_challenge,
-            };
-
-            #[cfg(test)]
-            let ref_data = ReferenceCheckData {
-                alpha,
-                beta,
-                gamma,
-                range_sep_challenge,
-                logic_sep_challenge,
-                fixed_base_sep_challenge,
-                var_base_sep_challenge,
-                z_challenge,
-                u_challenge,
-                l1_eval,
-                e_scalar: E_scalar,
-                shifted_witness_scalar,
-                f_scalars: f_scalars[..v_deg].to_vec(),
-            };
-            #[cfg(not(test))]
-            let ref_data = ();
-
-            Ok((prepared, ref_data))
         }
 
         /// Performs the verification of a [`Proof`] returning `Ok(())` if
@@ -666,7 +738,9 @@ pub(crate) mod alloc {
             static_tables: &StaticVerifierTables,
             bind_selectors: bool,
         ) -> Result<(), Error> {
-            let (prepared, _ref_data) = self.prepare_with_ref(
+            let (prepared, _ref_data) = prepare_with_ref(
+                &self.commitments().map(|point| point.to_bytes()),
+                &self.evaluations,
                 transcript,
                 domain,
                 public_input_roots,
