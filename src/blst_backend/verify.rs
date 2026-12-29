@@ -13,10 +13,10 @@ use core::ptr;
 use blst::{
     blst_fp, blst_fp_cneg, blst_fp_eucl_inverse, blst_fp_mul, blst_fp6,
     blst_fp12, blst_fp12_finalverify, blst_miller_loop_lines, blst_p1,
-    blst_p1_add_or_double, blst_p1_add_or_double_affine, blst_p1_affine,
-    blst_p1_affine_generator, blst_p1_affine_is_inf, blst_p1_double,
-    blst_p1_from_affine, blst_p1_mult, blst_p1_to_affine,
-    blst_p1s_mult_pippenger_scratch_sizeof, blst_p1s_to_affine,
+    blst_p1_add_or_double, blst_p1_affine, blst_p1_affine_generator,
+    blst_p1_affine_is_inf, blst_p1_double, blst_p1_from_affine, blst_p1_mult,
+    blst_p1_to_affine, blst_p1s_mult_pippenger_scratch_sizeof,
+    blst_p1s_to_affine,
 };
 use dusk_bls12_381::{BlsScalar, G1Affine};
 use rayon::prelude::*;
@@ -26,8 +26,8 @@ use super::msm::{
     reduce_window_tiles,
 };
 use super::{
-    SCALAR_BYTES, blst_p1s_to_g1_affines, fp_eq, g1_affine_to_blst,
-    scalar_to_blst_le_bytes,
+    SCALAR_BYTES, blst_p1s_to_g1_affines, fp_eq, fp_neg, g1_affine_to_blst,
+    p1_add, p1_add_affine, p1_double, scalar_to_blst_le_bytes,
 };
 use crate::proof_system::verifier_msm::{
     DYNAMIC_POINT_COUNT, STATIC_POINT_COUNT,
@@ -128,11 +128,11 @@ fn glv_beta() -> &'static blst_fp {
             blst_p1_to_affine(&mut g2_aff, &g2_proj);
 
             blst_p1_mult(&mut neg_xsq_g, &g_proj, x_sq_le.as_ptr(), 128);
-            blst_fp_cneg(&mut neg_xsq_g.y, &neg_xsq_g.y, true);
+            fp_neg(&mut neg_xsq_g.y);
             blst_p1_to_affine(&mut neg_xsq_g_aff, &neg_xsq_g);
 
             blst_p1_mult(&mut neg_xsq_g2, &g2_proj, x_sq_le.as_ptr(), 128);
-            blst_fp_cneg(&mut neg_xsq_g2.y, &neg_xsq_g2.y, true);
+            fp_neg(&mut neg_xsq_g2.y);
             blst_p1_to_affine(&mut neg_xsq_g2_aff, &neg_xsq_g2);
 
             blst_fp_eucl_inverse(&mut inv_gx, &g_aff.x);
@@ -211,9 +211,7 @@ pub(super) fn glv_straus_blst(
         }
         let mut cur = p1;
         for _ in 0..7 {
-            let prev = cur;
-            // SAFETY: valid point pointers.
-            unsafe { blst_p1_add_or_double(&mut cur, &prev, &p2) };
+            p1_add(&mut cur, &p2);
             projs.push(cur);
         }
     }
@@ -257,9 +255,7 @@ pub(super) fn glv_straus_blst(
     let mut started = false;
     for bit in (0..max_len).rev() {
         if started {
-            let cur = acc;
-            // SAFETY: valid Jacobian point.
-            unsafe { blst_p1_double(&mut acc, &cur) };
+            p1_double(&mut acc);
         }
         for i in 0..n {
             if bit < rem_lens[i] {
@@ -267,14 +263,9 @@ pub(super) fn glv_straus_blst(
                 if d != 0 {
                     let mut pt = tables[i][(d.unsigned_abs() as usize) >> 1];
                     if d < 0 {
-                        // SAFETY: negates y in place.
-                        unsafe { blst_fp_cneg(&mut pt.y, &pt.y, true) };
+                        fp_neg(&mut pt.y);
                     }
-                    let cur = acc;
-                    // SAFETY: valid Jacobian + affine pointers.
-                    unsafe {
-                        blst_p1_add_or_double_affine(&mut acc, &cur, &pt)
-                    };
+                    p1_add_affine(&mut acc, &pt);
                     started = true;
                 }
             }
@@ -289,14 +280,10 @@ pub(super) fn glv_straus_blst(
                     unsafe {
                         blst_fp_mul(&mut pt.x, &base.x, beta);
                         if d > 0 {
-                            blst_fp_cneg(&mut pt.y, &pt.y, true);
+                            fp_neg(&mut pt.y);
                         }
                     }
-                    let cur = acc;
-                    // SAFETY: valid Jacobian + affine pointers.
-                    unsafe {
-                        blst_p1_add_or_double_affine(&mut acc, &cur, &pt)
-                    };
+                    p1_add_affine(&mut acc, &pt);
                     started = true;
                 }
             }
@@ -379,11 +366,7 @@ impl BlstStaticVerifierTable {
                     for (i, base) in tooth_bases.iter_mut().enumerate() {
                         if (amask & (1u8 << i)) != 0 {
                             for _ in 0..64 {
-                                let cur = *base;
-                                // SAFETY: valid Jacobian point.
-                                unsafe {
-                                    blst_p1_double(base, &cur);
-                                }
+                                p1_double(base);
                             }
                         }
                     }
@@ -486,9 +469,7 @@ impl BlstStaticVerifierTable {
         let mut started = false;
         for shift in (0..64).rev() {
             if started {
-                let cur = acc;
-                // SAFETY: valid Jacobian point.
-                unsafe { blst_p1_double(&mut acc, &cur) };
+                p1_double(&mut acc);
             }
             for (g, group_limbs) in limbs.iter().enumerate() {
                 if !active_g[g] {
@@ -507,11 +488,7 @@ impl BlstStaticVerifierTable {
                         as usize;
                     if mask != 0 {
                         let pt = &self.tables[base_g + t * COMB_SUBSETS + mask];
-                        let cur = acc;
-                        // SAFETY: valid Jacobian + affine pointers.
-                        unsafe {
-                            blst_p1_add_or_double_affine(&mut acc, &cur, pt);
-                        }
+                        p1_add_affine(&mut acc, pt);
                         started = true;
                     }
                 }
@@ -541,8 +518,7 @@ pub(crate) fn verify_pairing_lines(
 
     let mut neg_left = g1_affine_to_blst(left);
     // e(left, x_h) * e(right, h) == 1  <=>  e(-left, x_h) == e(right, h)
-    // SAFETY: negates `y` coordinate in place.
-    unsafe { blst_fp_cneg(&mut neg_left.y, &neg_left.y, true) };
+    fp_neg(&mut neg_left.y);
     let right_blst = g1_affine_to_blst(right);
 
     let mut ml1 = blst_fp12::default();
@@ -581,13 +557,10 @@ pub(crate) fn verifier_msm_single_blst(
             let wzw_aff = g1_affine_to_blst(w_zw);
             let u_bytes = scalar_to_blst_le_bytes(u_challenge);
             let u_wzw = glv_straus_blst(&[wzw_aff], &u_bytes);
-            let cur = acc;
-            // SAFETY: valid Jacobian points.
-            unsafe { blst_p1_add_or_double(&mut acc, &cur, &u_wzw) };
+            p1_add(&mut acc, &u_wzw);
         }
         // Negate to produce `-(w_z + u * w_zw)`.
-        // SAFETY: negates Jacobian y coordinate in place.
-        unsafe { blst_fp_cneg(&mut acc.y, &acc.y, true) };
+        fp_neg(&mut acc.y);
         acc
     };
 
@@ -618,16 +591,14 @@ pub(crate) fn verifier_msm_single_blst(
             || glv_straus_blst(&pts[..count], &sbytes[..count * SCALAR_BYTES]),
         );
         let mut right = static_sum;
-        // SAFETY: valid Jacobian points.
-        unsafe { blst_p1_add_or_double(&mut right, &right, &dyn_sum) };
+        p1_add(&mut right, &dyn_sum);
         (left, right)
     } else {
         let left = compute_left();
         let mut right = static_table.eval_serial(static_scalars);
         let dyn_sum =
             glv_straus_blst(&pts[..count], &sbytes[..count * SCALAR_BYTES]);
-        // SAFETY: valid Jacobian points.
-        unsafe { blst_p1_add_or_double(&mut right, &right, &dyn_sum) };
+        p1_add(&mut right, &dyn_sum);
         (left, right)
     };
 
@@ -750,11 +721,7 @@ pub(crate) fn verify_single_pipelined_blst(
             let wzw_aff = g1_affine_to_blst(w_zw);
             let u_bytes = scalar_to_blst_le_bytes(u_challenge);
             let u_wzw = glv_straus_blst(&[wzw_aff], &u_bytes);
-            let cur = neg_left_proj;
-            // SAFETY: valid Jacobian points.
-            unsafe {
-                blst_p1_add_or_double(&mut neg_left_proj, &cur, &u_wzw);
-            }
+            p1_add(&mut neg_left_proj, &u_wzw);
         }
         let mut neg_left_aff = blst_p1_affine::default();
         let mut ml1 = blst_fp12::default();
@@ -811,19 +778,15 @@ pub(crate) fn verify_single_pipelined_blst(
             },
         );
         let mut right = static_sum;
-        // SAFETY: valid Jacobian points.
-        unsafe {
-            blst_p1_add_or_double(&mut right, &right, &dyn_a);
-            blst_p1_add_or_double(&mut right, &right, &dyn_b);
-        }
+        p1_add(&mut right, &dyn_a);
+        p1_add(&mut right, &dyn_b);
         ((l_inf, ml1), right)
     } else {
         let l = compute_neg_left_and_ml1();
         let mut right = static_table.eval_serial(static_scalars);
         let dyn_sum =
             glv_straus_blst(&pts[..count], &sbytes[..count * SCALAR_BYTES]);
-        // SAFETY: valid Jacobian points.
-        unsafe { blst_p1_add_or_double(&mut right, &right, &dyn_sum) };
+        p1_add(&mut right, &dyn_sum);
         (l, right)
     };
 
@@ -892,8 +855,7 @@ pub(crate) fn verify_batch_pipelined_blst(
             || msm_variable_base_proj(right_pts, right_scs),
         );
         if let Some(s) = s_opt {
-            // SAFETY: valid Jacobian points.
-            unsafe { blst_p1_add_or_double(&mut r, &r, &s) };
+            p1_add(&mut r, &s);
         }
         (l, r)
     } else {
@@ -901,8 +863,7 @@ pub(crate) fn verify_batch_pipelined_blst(
         let mut r = msm_variable_base_proj(right_pts, right_scs);
         if let Some((tbl, scs)) = static_part {
             let s = tbl.eval_serial(scs);
-            // SAFETY: valid Jacobian points.
-            unsafe { blst_p1_add_or_double(&mut r, &r, &s) };
+            p1_add(&mut r, &s);
         }
         (l, r)
     };

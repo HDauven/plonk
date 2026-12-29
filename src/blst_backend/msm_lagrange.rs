@@ -11,9 +11,8 @@ use alloc::vec::Vec;
 use core::ptr;
 
 use blst::{
-    blst_fp_cneg, blst_p1, blst_p1_add_or_double, blst_p1_add_or_double_affine,
-    blst_p1_affine, blst_p1_from_affine, blst_p1_mult,
-    blst_p1s_mult_pippenger_scratch_sizeof, blst_p1s_to_affine,
+    blst_p1, blst_p1_add_or_double, blst_p1_affine, blst_p1_from_affine,
+    blst_p1_mult, blst_p1s_mult_pippenger_scratch_sizeof, blst_p1s_to_affine,
 };
 use dusk_bls12_381::{BlsScalar, G1Affine};
 use rayon::prelude::*;
@@ -24,7 +23,8 @@ use super::msm::{
 };
 use super::msm_affine::{batched_affine_tile_pippenger, choose_affine_window};
 use super::{
-    SCALAR_BYTES, SCALAR_NBITS, blst_p1s_to_g1_affines, scalar_to_blst_le_bytes,
+    SCALAR_BYTES, SCALAR_NBITS, blst_p1s_to_g1_affines, fp_neg, p1_add,
+    p1_add_affine, scalar_to_blst_le_bytes,
 };
 use crate::fft::EvaluationDomain;
 
@@ -76,7 +76,7 @@ pub(crate) fn g1_ifft_blst(
                 // SAFETY: valid Jacobian points.
                 unsafe {
                     blst_p1_add_or_double(&mut pair[0], &u, &pair[1]);
-                    blst_fp_cneg(&mut neg_v.y, &neg_v.y, true);
+                    fp_neg(&mut neg_v.y);
                     blst_p1_add_or_double(&mut pair[1], &u, &neg_v);
                 }
             });
@@ -90,7 +90,7 @@ pub(crate) fn g1_ifft_blst(
                     // SAFETY: valid Jacobian points.
                     unsafe {
                         blst_p1_add_or_double(&mut lo[0], &u, &hi[0]);
-                        blst_fp_cneg(&mut neg_v.y, &neg_v.y, true);
+                        fp_neg(&mut neg_v.y);
                         blst_p1_add_or_double(&mut hi[0], &u, &neg_v);
                     }
                 }
@@ -102,7 +102,7 @@ pub(crate) fn g1_ifft_blst(
                     unsafe {
                         blst_p1_mult(&mut v, &hi[j], w.as_ptr(), SCALAR_NBITS);
                         blst_p1_add_or_double(&mut lo[j], &u, &v);
-                        blst_fp_cneg(&mut v.y, &v.y, true);
+                        fp_neg(&mut v.y);
                         blst_p1_add_or_double(&mut hi[j], &u, &v);
                     }
                 }
@@ -133,7 +133,7 @@ pub(crate) fn g1_ifft_blst(
                         // SAFETY: valid Jacobian points.
                         unsafe {
                             blst_p1_add_or_double(u_slot, &u, &v);
-                            blst_fp_cneg(&mut v.y, &v.y, true);
+                            fp_neg(&mut v.y);
                             blst_p1_add_or_double(v_slot, &u, &v);
                         }
                     });
@@ -196,8 +196,7 @@ const NEG_ONE_MONT: [u64; 4] = {
 
 #[inline(always)]
 fn neg_affine_blst(mut p: blst_p1_affine) -> blst_p1_affine {
-    // SAFETY: negates y coordinate in place (infinity has y=0 -> unchanged).
-    unsafe { blst_fp_cneg(&mut p.y, &p.y, true) };
+    fp_neg(&mut p.y);
     p
 }
 
@@ -268,26 +267,12 @@ pub(crate) fn msm_g1_lagrange_batch<const K: usize>(
                     continue;
                 }
                 if raw == crate::fast_fr::ONE_MONT {
-                    // SAFETY: valid Jacobian + affine pointers.
-                    unsafe {
-                        blst_p1_add_or_double_affine(
-                            &mut tiny[0],
-                            &tiny[0],
-                            &base,
-                        );
-                    }
+                    p1_add_affine(&mut tiny[0], &base);
                     continue;
                 }
                 if raw == NEG_ONE_MONT {
                     let nb = neg_affine_blst(base);
-                    // SAFETY: valid Jacobian + affine pointers.
-                    unsafe {
-                        blst_p1_add_or_double_affine(
-                            &mut tiny[0],
-                            &tiny[0],
-                            &nb,
-                        );
-                    }
+                    p1_add_affine(&mut tiny[0], &nb);
                     continue;
                 }
 
@@ -300,14 +285,7 @@ pub(crate) fn msm_g1_lagrange_batch<const K: usize>(
                 if (l1 | l2 | l3) == 0 {
                     if l0 <= 15 {
                         let slot = (l0 as usize) - 1;
-                        // SAFETY: valid Jacobian + affine pointers.
-                        unsafe {
-                            blst_p1_add_or_double_affine(
-                                &mut tiny[slot],
-                                &tiny[slot],
-                                &base,
-                            );
-                        }
+                        p1_add_affine(&mut tiny[slot], &base);
                     } else if l0 < 32768 {
                         pts16.push(base);
                         scs16.extend_from_slice(&(l0 as u16).to_le_bytes());
@@ -328,14 +306,7 @@ pub(crate) fn msm_g1_lagrange_batch<const K: usize>(
                         let nb = neg_affine_blst(base);
                         if v <= 15 {
                             let slot = (v as usize) - 1;
-                            // SAFETY: valid Jacobian + affine pointers.
-                            unsafe {
-                                blst_p1_add_or_double_affine(
-                                    &mut tiny[slot],
-                                    &tiny[slot],
-                                    &nb,
-                                );
-                            }
+                            p1_add_affine(&mut tiny[slot], &nb);
                         } else if v < 32768 {
                             pts16.push(nb);
                             scs16.extend_from_slice(&(v as u16).to_le_bytes());
@@ -382,10 +353,7 @@ pub(crate) fn msm_g1_lagrange_batch<const K: usize>(
     for acc in chunk_accs {
         let w = acc.wire_idx;
         for (dst, src) in wire_tiny[w].iter_mut().zip(acc.tiny_buckets.iter()) {
-            // SAFETY: valid Jacobian points.
-            unsafe {
-                blst_p1_add_or_double(dst, dst, src);
-            }
+            p1_add(dst, src);
         }
         w_pts16[w].extend_from_slice(&acc.pts16);
         w_scs16[w].extend_from_slice(&acc.scs16);
@@ -568,11 +536,8 @@ pub(crate) fn msm_g1_lagrange_batch<const K: usize>(
         let mut running = blst_p1::default();
         let mut sum = blst_p1::default();
         for b in (0..15).rev() {
-            // SAFETY: valid Jacobian points.
-            unsafe {
-                blst_p1_add_or_double(&mut running, &running, &wire_tiny[w][b]);
-                blst_p1_add_or_double(&mut sum, &sum, &running);
-            }
+            p1_add(&mut running, &wire_tiny[w][b]);
+            p1_add(&mut sum, &running);
         }
         projs[w] = sum;
     }
@@ -580,8 +545,7 @@ pub(crate) fn msm_g1_lagrange_batch<const K: usize>(
     // Add small job results.
     for (job_idx, pt) in small_results {
         let w = jobs[job_idx].wire_idx;
-        // SAFETY: valid Jacobian points.
-        unsafe { blst_p1_add_or_double(&mut projs[w], &projs[w], &pt) };
+        p1_add(&mut projs[w], &pt);
     }
 
     // Reduce tiled job results into each wire's accumulator.
@@ -594,8 +558,7 @@ pub(crate) fn msm_g1_lagrange_batch<const K: usize>(
         cursor += ny * nx;
         let acc = reduce_window_tiles(slice, window, ny, nx);
         let w = jobs[job_idx].wire_idx;
-        // SAFETY: valid Jacobian points.
-        unsafe { blst_p1_add_or_double(&mut projs[w], &projs[w], &acc) };
+        p1_add(&mut projs[w], &acc);
     }
 
     blst_p1s_to_g1_affines(&projs)

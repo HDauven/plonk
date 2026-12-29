@@ -11,17 +11,17 @@ use alloc::vec::Vec;
 use core::ptr;
 
 use blst::{
-    blst_p1, blst_p1_add_or_double, blst_p1_affine, blst_p1_double,
-    blst_p1_from_affine, blst_p1_mult, blst_p1s_mult_pippenger,
-    blst_p1s_mult_pippenger_scratch_sizeof, blst_p1s_tile_pippenger,
+    blst_p1, blst_p1_affine, blst_p1_from_affine, blst_p1_mult,
+    blst_p1s_mult_pippenger, blst_p1s_mult_pippenger_scratch_sizeof,
+    blst_p1s_tile_pippenger,
 };
 use dusk_bls12_381::{BlsScalar, G1Affine};
 use rayon::prelude::*;
 
 use super::{
     PIPPENGER_SCRATCH, SCALAR_BYTES, SCALAR_NBITS, blst_p1s_to_g1_affines,
-    g1_affine_to_blst, msm_g1_batch_affine, scalar_to_blst_le_bytes,
-    scalars_to_le_bytes_vec,
+    g1_affine_to_blst, msm_g1_batch_affine, p1_add, p1_double,
+    scalar_to_blst_le_bytes, scalars_to_le_bytes_vec,
 };
 
 /// Descriptor for one Pippenger window tile in a batched MSM.
@@ -256,13 +256,11 @@ pub(super) fn reduce_window_tiles(
     for w_idx in (0..ny).rev() {
         let row = &slice[w_idx * nx..(w_idx + 1) * nx];
         for tile_pt in row {
-            // SAFETY: valid Jacobian points.
-            unsafe { blst_p1_add_or_double(&mut acc, &acc, tile_pt) };
+            p1_add(&mut acc, tile_pt);
         }
         if w_idx > 0 {
             for _ in 0..window {
-                // SAFETY: valid Jacobian point.
-                unsafe { blst_p1_double(&mut acc, &acc) };
+                p1_double(&mut acc);
             }
         }
     }

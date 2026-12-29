@@ -25,10 +25,11 @@ use core::cell::RefCell;
 use core::ptr;
 
 use blst::{
-    BLST_ERROR, blst_fp, blst_fp6, blst_fr, blst_fr_eucl_inverse, blst_p1,
+    BLST_ERROR, blst_fp, blst_fp_cneg, blst_fp6, blst_fr, blst_fr_eucl_inverse,
+    blst_p1, blst_p1_add_or_double, blst_p1_add_or_double_affine,
     blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_is_inf,
-    blst_p1_to_affine, blst_p1_uncompress, blst_p1s_to_affine, blst_p2_affine,
-    blst_p2_uncompress, blst_precompute_lines, blst_scalar,
+    blst_p1_double, blst_p1_to_affine, blst_p1_uncompress, blst_p1s_to_affine,
+    blst_p2_affine, blst_p2_uncompress, blst_precompute_lines, blst_scalar,
     blst_scalar_from_fr,
 };
 use dusk_bls12_381::{BlsScalar, G1Affine, G2Affine};
@@ -76,6 +77,46 @@ fn fp_is_zero(x: &blst_fp) -> bool {
 #[inline(always)]
 fn fp_eq(a: &blst_fp, b: &blst_fp) -> bool {
     a.l == b.l
+}
+
+/// `acc += rhs`, complete for equal, opposite and infinite inputs.
+///
+/// `blst` lets the output alias an input for each in-place operation below,
+/// but `&mut acc` and `&acc` may not be live together in Rust, so both
+/// arguments are derived from one raw pointer.
+#[inline(always)]
+fn p1_add(acc: &mut blst_p1, rhs: &blst_p1) {
+    let acc: *mut blst_p1 = acc;
+    // SAFETY: `acc` comes from an exclusive reference and `rhs` cannot overlap
+    // it; `blst` supports `out == a`.
+    unsafe { blst_p1_add_or_double(acc, acc, rhs) };
+}
+
+/// `acc += rhs` for an affine `rhs`, complete like [`p1_add`].
+#[inline(always)]
+fn p1_add_affine(acc: &mut blst_p1, rhs: &blst_p1_affine) {
+    let acc: *mut blst_p1 = acc;
+    // SAFETY: as in `p1_add`.
+    unsafe { blst_p1_add_or_double_affine(acc, acc, rhs) };
+}
+
+/// `acc = 2 * acc`.
+#[inline(always)]
+fn p1_double(acc: &mut blst_p1) {
+    let acc: *mut blst_p1 = acc;
+    // SAFETY: `acc` comes from an exclusive reference; `blst` supports
+    // `out == a`.
+    unsafe { blst_p1_double(acc, acc) };
+}
+
+/// `x = -x`. Negating `y` negates an affine or Jacobian point and leaves
+/// infinity unchanged.
+#[inline(always)]
+fn fp_neg(x: &mut blst_fp) {
+    let x: *mut blst_fp = x;
+    // SAFETY: `x` comes from an exclusive reference; `blst` supports
+    // `ret == a`.
+    unsafe { blst_fp_cneg(x, x, true) };
 }
 
 /// Fast binary-Euclidean `Fr` inversion via `blst` ADX/BMI2 assembly.

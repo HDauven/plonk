@@ -9,10 +9,9 @@
 use alloc::vec::Vec;
 
 use blst::{
-    blst_fp, blst_fp_cneg, blst_fp_eucl_inverse, blst_fp_mul, blst_fp_sqr,
-    blst_fp_sub, blst_p1, blst_p1_add_or_double, blst_p1_add_or_double_affine,
-    blst_p1_affine, blst_p1_double, blst_p1_from_affine, blst_p1_to_affine,
-    blst_p1s_mult_pippenger_scratch_sizeof,
+    blst_fp, blst_fp_eucl_inverse, blst_fp_mul, blst_fp_sqr, blst_fp_sub,
+    blst_p1, blst_p1_affine, blst_p1_double, blst_p1_from_affine,
+    blst_p1_to_affine, blst_p1s_mult_pippenger_scratch_sizeof,
 };
 use dusk_bls12_381::{BlsScalar, G1Affine};
 use rayon::prelude::*;
@@ -23,7 +22,7 @@ use super::msm::{
 };
 use super::{
     AFFINE_SCRATCH, FP_ONE_MONT, SCALAR_BYTES, SCALAR_NBITS,
-    blst_p1s_to_g1_affines, fp_eq, fp_is_zero,
+    blst_p1s_to_g1_affines, fp_eq, fp_is_zero, fp_neg, p1_add, p1_add_affine,
 };
 
 const AFFINE_BATCH_SIZE: usize = 256;
@@ -156,8 +155,7 @@ fn flush_affine_batch(
         let neg = (psign >> 31) != 0;
         let mut y2 = points[pidx].y;
         if neg {
-            // SAFETY: negates y in place.
-            unsafe { blst_fp_cneg(&mut y2, &y2, true) };
+            fp_neg(&mut y2);
         }
 
         if special[k] {
@@ -272,8 +270,7 @@ pub(super) fn batched_affine_tile_pippenger(
             if (occupied[word] & mask) == 0 {
                 let mut pt = points[i];
                 if neg {
-                    // SAFETY: negates y in place.
-                    unsafe { blst_fp_cneg(&mut pt.y, &pt.y, true) };
+                    fp_neg(&mut pt.y);
                 }
                 buckets[bidx] = pt;
                 occupied[word] |= mask;
@@ -335,8 +332,7 @@ pub(super) fn batched_affine_tile_pippenger(
                     let neg = (psign >> 31) != 0;
                     let mut pt = points[pidx];
                     if neg {
-                        // SAFETY: negates y in place.
-                        unsafe { blst_fp_cneg(&mut pt.y, &pt.y, true) };
+                        fp_neg(&mut pt.y);
                     }
                     buckets[bidx] = pt;
                     occupied[word] |= mask;
@@ -376,17 +372,12 @@ pub(super) fn batched_affine_tile_pippenger(
                         let neg = (psign >> 31) != 0;
                         let mut pt = points[pidx];
                         if neg {
-                            // SAFETY: negates y in place.
-                            unsafe { blst_fp_cneg(&mut pt.y, &pt.y, true) };
+                            fp_neg(&mut pt.y);
                         }
                         if let Some((_, acc)) =
                             overflow.iter_mut().find(|(b, _)| *b == bidx_u16)
                         {
-                            let cur = *acc;
-                            // SAFETY: valid Jacobian + affine pointers.
-                            unsafe {
-                                blst_p1_add_or_double_affine(acc, &cur, &pt);
-                            }
+                            p1_add_affine(acc, &pt);
                         } else {
                             let mut acc = blst_p1::default();
                             // SAFETY: valid affine/Jacobian pointers.
@@ -431,32 +422,16 @@ pub(super) fn batched_affine_tile_pippenger(
         let mut started = false;
         for b in (0..num_buckets).rev() {
             if ((occupied[b >> 6] >> (b & 63)) & 1) != 0 {
-                // SAFETY: valid Jacobian + affine pointers.
-                unsafe {
-                    blst_p1_add_or_double_affine(
-                        &mut running,
-                        &running,
-                        &buckets[b],
-                    );
-                }
+                p1_add_affine(&mut running, &buckets[b]);
                 started = true;
             }
             if ov_idx < overflow.len() && overflow[ov_idx].0 as usize == b {
-                let cur = running;
-                // SAFETY: valid Jacobian pointers.
-                unsafe {
-                    blst_p1_add_or_double(
-                        &mut running,
-                        &cur,
-                        &overflow[ov_idx].1,
-                    );
-                }
+                p1_add(&mut running, &overflow[ov_idx].1);
                 ov_idx += 1;
                 started = true;
             }
             if started {
-                // SAFETY: valid Jacobian pointers.
-                unsafe { blst_p1_add_or_double(&mut sum, &sum, &running) };
+                p1_add(&mut sum, &running);
             }
         }
         sum
