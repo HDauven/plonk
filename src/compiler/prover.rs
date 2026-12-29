@@ -25,6 +25,15 @@ use crate::proof_system::{ProverKey, VerifierKey, linearization_poly};
 use crate::transcript::TranscriptProtocol;
 use crate::util::batch_inversion;
 
+/// Immutable prover state shared by every clone of a [`Prover`].
+///
+/// Targets without `std` may lack the atomics `Arc` needs, so there a clone
+/// copies the state.
+#[cfg(feature = "std")]
+type Shared<T> = alloc::sync::Arc<T>;
+#[cfg(not(feature = "std"))]
+type Shared<T> = alloc::boxed::Box<T>;
+
 /// Turbo Prover with processed keys
 ///
 /// Proving is not constant-time: an attacker who can observe the proving
@@ -32,23 +41,22 @@ use crate::util::batch_inversion;
 #[derive(Clone)]
 pub struct Prover {
     label: Vec<u8>,
-    pub(crate) prover_key: ProverKey,
-    pub(crate) commit_key: CommitKey,
+    pub(crate) prover_key: Shared<ProverKey>,
+    pub(crate) commit_key: Shared<CommitKey>,
     #[cfg(feature = "blst-backend")]
-    blst_powers: alloc::sync::Arc<Vec<blst::blst_p1_affine>>,
+    blst_powers: Shared<Vec<blst::blst_p1_affine>>,
     #[cfg(feature = "blst-backend")]
     blst_lagrange_powers:
-        alloc::sync::Arc<std::sync::OnceLock<Vec<blst::blst_p1_affine>>>,
+        Shared<std::sync::OnceLock<Vec<blst::blst_p1_affine>>>,
     pub(crate) verifier_key: VerifierKey,
     pub(crate) transcript: Transcript,
-    sigma_evaluations: [Vec<BlsScalar>; 4],
+    sigma_evaluations: Shared<[Vec<BlsScalar>; 4]>,
     domain: EvaluationDomain,
-    #[cfg_attr(feature = "std", allow(dead_code))]
     quotient_domain: EvaluationDomain,
-    #[cfg_attr(feature = "std", allow(dead_code))]
     vanishing_coset_inverses: [BlsScalar; 8],
     #[cfg(feature = "std")]
-    fast_cache: crate::fast_quotient::FastProverCache,
+    fast_cache:
+        Shared<std::sync::OnceLock<crate::fast_quotient::FastProverCache>>,
     pub(crate) size: usize,
     pub(crate) constraints: usize,
     public_input_indexes: Vec<usize>,
@@ -117,37 +125,26 @@ impl Prover {
 
         let transcript =
             Transcript::base(label.as_slice(), &verifier_key, constraints);
-        let sigma_evaluations = [
+        let sigma_evaluations = Shared::new([
             domain.fft(&prover_key.permutation.s_sigma_1.0),
             domain.fft(&prover_key.permutation.s_sigma_2.0),
             domain.fft(&prover_key.permutation.s_sigma_3.0),
             domain.fft(&prover_key.permutation.s_sigma_4.0),
-        ];
-
-        #[cfg(feature = "std")]
-        let fast_cache = crate::fast_quotient::FastProverCache::new(
-            &domain,
-            &quotient_domain,
-            &prover_key,
-            &vanishing_coset_inverses,
-        );
+        ]);
 
         #[cfg(feature = "blst-backend")]
-        let blst_powers = alloc::sync::Arc::new(
-            crate::blst_backend::g1_affines_to_blst(&commit_key.powers_of_g),
-        );
-        #[cfg(feature = "blst-backend")]
-        let blst_lagrange_powers =
-            alloc::sync::Arc::new(std::sync::OnceLock::new());
+        let blst_powers = Shared::new(crate::blst_backend::g1_affines_to_blst(
+            &commit_key.powers_of_g,
+        ));
 
         Ok(Self {
             label,
-            prover_key,
-            commit_key,
+            prover_key: Shared::new(prover_key),
+            commit_key: Shared::new(commit_key),
             #[cfg(feature = "blst-backend")]
             blst_powers,
             #[cfg(feature = "blst-backend")]
-            blst_lagrange_powers,
+            blst_lagrange_powers: Shared::default(),
             verifier_key,
             transcript,
             sigma_evaluations,
@@ -155,10 +152,24 @@ impl Prover {
             quotient_domain,
             vanishing_coset_inverses,
             #[cfg(feature = "std")]
-            fast_cache,
+            fast_cache: Shared::default(),
             size,
             constraints,
             public_input_indexes,
+        })
+    }
+
+    /// Quotient and FFT tables, built by the first proof of this prover or of
+    /// any of its clones.
+    #[cfg(feature = "std")]
+    fn fast_cache(&self) -> &crate::fast_quotient::FastProverCache {
+        self.fast_cache.get_or_init(|| {
+            crate::fast_quotient::FastProverCache::new(
+                &self.domain,
+                &self.quotient_domain,
+                &self.prover_key,
+                &self.vanishing_coset_inverses,
+            )
         })
     }
 
@@ -654,6 +665,8 @@ impl Prover {
 
         let size = self.size;
         let domain = self.domain;
+        #[cfg(feature = "std")]
+        let fast_cache = self.fast_cache();
 
         let mut transcript = self.transcript_for_version(version);
 
@@ -725,8 +738,8 @@ impl Prover {
             let blind_fast = |i: usize| {
                 let mut coeffs = crate::fast_fr::serial_ifft_bls_fast(
                     witness_slices[i],
-                    &self.fast_cache.domain_ifft_roots,
-                    self.fast_cache.domain_size_inv,
+                    &fast_cache.domain_ifft_roots,
+                    fast_cache.domain_size_inv,
                     domain.log_size_of_group,
                 );
                 for (j, blinding_scalar) in
@@ -831,8 +844,8 @@ impl Prover {
                 core::array::from_fn(|_| BlsScalar::random(&mut *rng));
             let mut coeffs = crate::fast_fr::serial_ifft_bls_fast(
                 &permutation,
-                &self.fast_cache.domain_ifft_roots,
-                self.fast_cache.domain_size_inv,
+                &fast_cache.domain_ifft_roots,
+                fast_cache.domain_size_inv,
                 domain.log_size_of_group,
             );
             for (j, blinding_scalar) in blinders.into_iter().enumerate() {
@@ -875,8 +888,8 @@ impl Prover {
             #[cfg(feature = "std")]
             let coeffs = crate::fast_fr::serial_ifft_bls_fast(
                 &dense_public_inputs,
-                &self.fast_cache.domain_ifft_roots,
-                self.fast_cache.domain_size_inv,
+                &fast_cache.domain_ifft_roots,
+                fast_cache.domain_size_inv,
                 domain.log_size_of_group,
             );
             #[cfg(not(feature = "std"))]
@@ -901,8 +914,7 @@ impl Prover {
             mut t_mid_vec,
             mut t_high_vec,
             mut t_fourth_vec,
-        ] = self
-            .fast_cache
+        ] = fast_cache
             .compute_split_quotient(&domain, &z_poly, wires, &pi_poly, args)?;
         #[cfg(not(feature = "std"))]
         let [
@@ -1205,7 +1217,7 @@ mod tests {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
-    use super::Prover;
+    use super::{Prover, Shared};
     use crate::error::Error;
     use crate::fft::{EvaluationDomain, Evaluations, Polynomial};
     use crate::prelude::{
@@ -1314,6 +1326,43 @@ mod tests {
             .prove(&mut decoded_rng, &MinimalCircuit)
             .expect("decoded prover should prove");
         assert_eq!(decoded_proof, original_proof);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn clones_share_state_and_derived_tables_are_built_by_the_first_proof() {
+        let mut rng = StdRng::seed_from_u64(51);
+        let pp = PublicParameters::setup(1 << 6, &mut rng)
+            .expect("public parameters should build");
+        let (compiled, _) = Compiler::compile::<MinimalCircuit>(&pp, b"lazy")
+            .expect("circuit should compile");
+        let decoded = Prover::try_from_bytes(compiled.to_bytes())
+            .expect("prover bytes should decode");
+
+        for prover in [compiled, decoded] {
+            let clone = prover.clone();
+            assert!(Shared::ptr_eq(&prover.prover_key, &clone.prover_key));
+            assert!(Shared::ptr_eq(&prover.commit_key, &clone.commit_key));
+            assert!(Shared::ptr_eq(
+                &prover.sigma_evaluations,
+                &clone.sigma_evaluations
+            ));
+            assert!(prover.fast_cache.get().is_none());
+
+            // A proof by a clone fills the tables for the original, whose
+            // proofs do not change.
+            let proof = clone
+                .prove(&mut StdRng::seed_from_u64(52), &MinimalCircuit)
+                .expect("clone should prove");
+            let built = prover.fast_cache.get().expect("tables are shared");
+            assert!(core::ptr::eq(built, clone.fast_cache()));
+            assert_eq!(
+                prover
+                    .prove(&mut StdRng::seed_from_u64(52), &MinimalCircuit)
+                    .expect("original should prove"),
+                proof
+            );
+        }
     }
 
     #[test]
@@ -1499,7 +1548,7 @@ mod tests {
             Prover::new(
                 prover.label.clone(),
                 prover_key,
-                prover.commit_key.clone(),
+                (*prover.commit_key).clone(),
                 prover.verifier_key,
                 size,
                 constraints,
@@ -1513,7 +1562,7 @@ mod tests {
             ));
         };
 
-        let mut short_evaluations = prover.prover_key.clone();
+        let mut short_evaluations = (*prover.prover_key).clone();
         short_evaluations.v_h_coset_8n.evals.pop();
         assert_invalid_data(rebuild(
             short_evaluations,
@@ -1521,7 +1570,7 @@ mod tests {
             prover.constraints,
         ));
 
-        let mut zero_evaluation = prover.prover_key.clone();
+        let mut zero_evaluation = (*prover.prover_key).clone();
         zero_evaluation.v_h_coset_8n.evals[0] = BlsScalar::zero();
         assert_invalid_data(rebuild(
             zero_evaluation,
@@ -1530,7 +1579,7 @@ mod tests {
         ));
 
         assert_invalid_data(rebuild(
-            prover.prover_key.clone(),
+            (*prover.prover_key).clone(),
             prover.size,
             prover.size + 1,
         ));
@@ -1838,7 +1887,8 @@ mod tests {
                 .expect("circuit should compile");
 
         // Shorten q_m with coset evaluations that still match it.
-        let q_m = &mut prover.prover_key.arithmetic.q_m;
+        let mut key = (*prover.prover_key).clone();
+        let q_m = &mut key.arithmetic.q_m;
         assert!(q_m.0.len() > 1);
         let domain = q_m.1.domain();
         let shorter = Polynomial::from_coefficients_vec(q_m.0[1..].to_vec());
@@ -1847,6 +1897,7 @@ mod tests {
             shorter,
             Evaluations::from_vec_and_domain(evaluations, domain),
         );
+        prover.prover_key = Shared::new(key);
         let bytes = prover.to_bytes();
 
         let decoded = Prover::try_from_bytes(&bytes)
@@ -1857,8 +1908,9 @@ mod tests {
         // for every selector and sigma the encoding stores.
         for i in 0..prover_key_pairs!(prover.prover_key, &).len() {
             let mut prover = prover.clone();
-            prover_key_pairs!(prover.prover_key, &mut)[i].1.evals[0] +=
-                BlsScalar::one();
+            let mut key = (*prover.prover_key).clone();
+            prover_key_pairs!(key, &mut)[i].1.evals[0] += BlsScalar::one();
+            prover.prover_key = Shared::new(key);
             assert!(matches!(
                 Prover::try_from_bytes(prover.to_bytes()),
                 Err(Error::BytesError(dusk_bytes::Error::InvalidData))

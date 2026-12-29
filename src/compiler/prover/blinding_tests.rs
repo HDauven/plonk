@@ -9,7 +9,7 @@ use dusk_bytes::{DeserializableSlice, Serializable};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
-use super::Prover;
+use super::{Prover, Shared};
 use crate::error::Error;
 use crate::fft::EvaluationDomain;
 use crate::prelude::{
@@ -117,8 +117,9 @@ fn blinded_proofs_respect_exact_key_capacity_after_serialization() {
             // Undersized keys must fail when used for proving.
             for allowance in [6, 8] {
                 let mut short_prover = prover.clone();
-                short_prover.commit_key =
-                    pp.commit_key.truncate(size + allowance).unwrap();
+                short_prover.commit_key = Shared::new(
+                    pp.commit_key.truncate(size + allowance).unwrap(),
+                );
                 let short_prover =
                     Prover::try_from_bytes(short_prover.to_bytes()).unwrap();
                 assert!(matches!(
@@ -266,7 +267,7 @@ fn fresh_blinding_preserves_statement_and_rejects_invalid_assignments() {
             for oversized in [false, true] {
                 let mut prover = prover.clone();
                 if oversized {
-                    prover.commit_key = pp.commit_key.clone();
+                    prover.commit_key = Shared::new(pp.commit_key.clone());
                 }
                 assert!(matches!(
                     prover.prove_with_version(&mut rng, &invalid, version),
