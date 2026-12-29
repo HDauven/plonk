@@ -20,8 +20,8 @@ use rayon::prelude::*;
 
 use super::{
     PIPPENGER_SCRATCH, SCALAR_BYTES, SCALAR_NBITS, blst_p1s_to_g1_affines,
-    g1_affine_to_blst, msm_g1_batch_affine, p1_add, p1_double,
-    scalar_to_blst_le_bytes, scalars_to_le_bytes_vec,
+    g1_affine_to_blst, p1_add, p1_double, scalar_to_blst_le_bytes,
+    scalars_to_le_bytes_vec,
 };
 
 /// Descriptor for one Pippenger window tile in a batched MSM.
@@ -390,9 +390,6 @@ pub(crate) fn msm_g1_batch<const K: usize>(
     }
 
     let num_threads = rayon::current_num_threads();
-    if num_threads > 1 && max_len >= 1024 {
-        return msm_g1_batch_affine(bases, polys, None);
-    }
     if num_threads <= 1 || max_len < 64 {
         return msm_g1_batch_serial(bases, &polys, &lengths);
     }

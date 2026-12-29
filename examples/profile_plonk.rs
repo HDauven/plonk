@@ -131,6 +131,17 @@ fn main() {
         std::env::var("RAYON_NUM_THREADS").ok()
     );
 
+    match std::env::args().nth(1).as_deref() {
+        Some("prove") => bench_provers(),
+        Some("verify") => bench_verifier(),
+        _ => {
+            bench_provers();
+            bench_verifier();
+        }
+    }
+}
+
+fn bench_provers() {
     let pp = PublicParameters::setup(1 << 16, &mut StdRng::seed_from_u64(42))
         .expect("setup failed");
 
@@ -139,7 +150,9 @@ fn main() {
     bench_prove::<{ 1 << 14 }>(&pp, 5);
     bench_prove::<{ 1 << 15 }>(&pp, 5);
     bench_prove::<{ 1 << 16 }>(&pp, 3);
+}
 
+fn bench_verifier() {
     // Verification benchmarks (32 public inputs, matching
     // benches/verification.rs)
     let pp_v = PublicParameters::setup(1 << 6, &mut StdRng::seed_from_u64(99))

@@ -105,7 +105,7 @@ fn glv_decompose_bytes(bytes: &[u8; SCALAR_BYTES]) -> (u128, u128) {
 /// form) such that `phi(x, y) = (beta * x, y) = [-x^2]P` on G1. Derived and
 /// self-verified once against `G1::generator()` and `2 * G1::generator()` at
 /// initialization time.
-fn glv_beta() -> &'static blst_fp {
+pub(super) fn glv_beta() -> &'static blst_fp {
     static BETA: std::sync::OnceLock<blst_fp> = std::sync::OnceLock::new();
     BETA.get_or_init(|| {
         let x_sq_le = GLV_X_SQ.to_le_bytes();

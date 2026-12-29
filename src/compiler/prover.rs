@@ -44,10 +44,7 @@ pub struct Prover {
     pub(crate) prover_key: Shared<ProverKey>,
     pub(crate) commit_key: Shared<CommitKey>,
     #[cfg(feature = "blst-backend")]
-    blst_powers: Shared<Vec<blst::blst_p1_affine>>,
-    #[cfg(feature = "blst-backend")]
-    blst_lagrange_powers:
-        Shared<std::sync::OnceLock<Vec<blst::blst_p1_affine>>>,
+    commit_tables: Shared<crate::blst_backend::CommitTables>,
     pub(crate) verifier_key: VerifierKey,
     pub(crate) transcript: Transcript,
     sigma_evaluations: Shared<[Vec<BlsScalar>; 4]>,
@@ -132,19 +129,12 @@ impl Prover {
             domain.fft(&prover_key.permutation.s_sigma_4.0),
         ]);
 
-        #[cfg(feature = "blst-backend")]
-        let blst_powers = Shared::new(crate::blst_backend::g1_affines_to_blst(
-            &commit_key.powers_of_g,
-        ));
-
         Ok(Self {
             label,
             prover_key: Shared::new(prover_key),
             commit_key: Shared::new(commit_key),
             #[cfg(feature = "blst-backend")]
-            blst_powers,
-            #[cfg(feature = "blst-backend")]
-            blst_lagrange_powers: Shared::default(),
+            commit_tables: Shared::default(),
             verifier_key,
             transcript,
             sigma_evaluations,
@@ -163,7 +153,7 @@ impl Prover {
     /// any of its clones.
     #[cfg(feature = "std")]
     fn fast_cache(&self) -> &crate::fast_quotient::FastProverCache {
-        self.fast_cache.get_or_init(|| {
+        crate::util::get_or_build(&self.fast_cache, || {
             crate::fast_quotient::FastProverCache::new(
                 &self.domain,
                 &self.quotient_domain,
@@ -299,67 +289,42 @@ impl Prover {
         core::array::from_fn(|i| targets[i].0.evaluate(&targets[i].1))
     }
 
-    fn commit_one(&self, polynomial: &Polynomial) -> Result<Commitment, Error> {
-        #[cfg(feature = "blst-backend")]
-        {
-            if polynomial.degree() > self.commit_key.max_degree()
-                || polynomial.len() > self.blst_powers.len()
-            {
-                return Err(Error::PolynomialDegreeTooLarge);
-            }
-            Ok(Commitment::from(crate::blst_backend::msm_g1(
-                &self.blst_powers,
-                polynomial,
-            )))
-        }
-        #[cfg(not(feature = "blst-backend"))]
-        {
-            self.commit_key.commit(polynomial)
-        }
-    }
-
-    fn commit_polynomials<const K: usize>(
+    /// Commit to several polynomials at once.
+    fn commit<const K: usize>(
         &self,
         polynomials: [&Polynomial; K],
     ) -> Result<[Commitment; K], Error> {
         #[cfg(feature = "blst-backend")]
         {
-            let max_degree = self.commit_key.max_degree();
-            let max_len = self.blst_powers.len();
-            for poly in &polynomials {
-                if poly.degree() > max_degree || poly.len() > max_len {
-                    return Err(Error::PolynomialDegreeTooLarge);
-                }
+            let powers = &self.commit_key.powers_of_g;
+            if polynomials.iter().any(|poly| poly.len() > powers.len()) {
+                return Err(Error::PolynomialDegreeTooLarge);
             }
-            let raw = polynomials.map(|p| &p[..]);
-            let affines =
-                crate::blst_backend::msm_g1_batch(&self.blst_powers, raw);
-            Ok(affines.map(Commitment::from))
+            if let Some(commitments) = self
+                .commit_tables
+                .commit(powers, polynomials.map(|poly| &poly[..]))
+            {
+                return Ok(commitments.map(Commitment::from));
+            }
         }
 
-        #[cfg(all(feature = "std", not(feature = "blst-backend")))]
+        let mut out = [Commitment::default(); K];
+        #[cfg(feature = "std")]
         {
             use rayon::prelude::*;
 
-            let mut results: Vec<Result<Commitment, Error>> = polynomials
-                .par_iter()
-                .map(|poly| self.commit_key.commit(poly))
-                .collect();
-            let mut out = [Commitment::default(); K];
-            for (slot, res) in out.iter_mut().zip(results.drain(..)) {
-                *slot = res?;
-            }
-            Ok(out)
+            out.par_iter_mut().zip(&polynomials[..]).try_for_each(
+                |(slot, poly)| {
+                    *slot = self.commit_key.commit(poly)?;
+                    Ok::<_, Error>(())
+                },
+            )?;
         }
-
         #[cfg(not(feature = "std"))]
-        {
-            let mut out = [Commitment::default(); K];
-            for (slot, poly) in out.iter_mut().zip(polynomials.iter()) {
-                *slot = self.commit_key.commit(poly)?;
-            }
-            Ok(out)
+        for (slot, poly) in out.iter_mut().zip(polynomials) {
+            *slot = self.commit_key.commit(poly)?;
         }
+        Ok(out)
     }
 
     fn prepare_serialize(
@@ -768,45 +733,36 @@ impl Prover {
         // commit to wire polynomials
         // ([a(x)]_1, [b(x)]_1, [c(x)]_1, [d(x)]_1)
         #[cfg(feature = "blst-backend")]
-        let [a_comm, b_comm, c_comm, d_comm] = {
-            if size + 3 <= self.blst_powers.len()
-                && a_poly.degree() <= self.commit_key.max_degree()
-                && b_poly.degree() <= self.commit_key.max_degree()
-                && c_poly.degree() <= self.commit_key.max_degree()
-                && d_poly.degree() <= self.commit_key.max_degree()
-            {
-                let lagrange_powers =
-                    self.blst_lagrange_powers.get_or_init(|| {
-                        crate::blst_backend::g1_ifft_blst(
-                            &self.blst_powers[..size],
-                            &domain,
-                        )
-                    });
-                let blinder_slices = [
-                    &wire_blinders[..3],
-                    &wire_blinders[3..6],
-                    &wire_blinders[6..8],
-                    &wire_blinders[8..],
-                ];
-                let affines = crate::blst_backend::msm_g1_lagrange_batch(
-                    lagrange_powers,
-                    &self.blst_powers,
-                    [
-                        a_scalars.as_slice(),
-                        b_scalars.as_slice(),
-                        c_scalars.as_slice(),
-                        d_scalars.as_slice(),
-                    ],
-                    blinder_slices,
-                );
-                affines.map(Commitment::from)
-            } else {
-                self.commit_polynomials([&a_poly, &b_poly, &c_poly, &d_poly])?
+        let wire_commitments = {
+            for (wire, blinders) in [
+                (&mut a_scalars, &wire_blinders[..3]),
+                (&mut b_scalars, &wire_blinders[3..6]),
+                (&mut c_scalars, &wire_blinders[6..8]),
+                (&mut d_scalars, &wire_blinders[8..]),
+            ] {
+                wire.extend_from_slice(blinders);
             }
+            let commitments = self.commit_tables.commit_wires(
+                &self.commit_key.powers_of_g,
+                &domain,
+                [&a_scalars, &b_scalars, &c_scalars, &d_scalars],
+            );
+            for wire in [
+                &mut a_scalars,
+                &mut b_scalars,
+                &mut c_scalars,
+                &mut d_scalars,
+            ] {
+                wire.truncate(size);
+            }
+            commitments.map(|c| c.map(Commitment::from))
         };
         #[cfg(not(feature = "blst-backend"))]
-        let [a_comm, b_comm, c_comm, d_comm] =
-            self.commit_polynomials([&a_poly, &b_poly, &c_poly, &d_poly])?;
+        let wire_commitments = None;
+        let [a_comm, b_comm, c_comm, d_comm] = match wire_commitments {
+            Some(commitments) => commitments,
+            None => self.commit([&a_poly, &b_poly, &c_poly, &d_poly])?,
+        };
         #[cfg(feature = "std")]
         let t_wire_msm = t_start.map(|_| std::time::Instant::now());
 
@@ -858,7 +814,7 @@ impl Prover {
         let z_poly = Self::blind_poly(rng, &permutation, 2, &domain);
         #[cfg(feature = "std")]
         let t_perm = t_start.map(|_| std::time::Instant::now());
-        let z_comm = self.commit_one(&z_poly)?;
+        let [z_comm] = self.commit([&z_poly])?;
         #[cfg(feature = "std")]
         let t_z_msm = t_start.map(|_| std::time::Instant::now());
         transcript.append_commitment(b"z_comm", &z_comm);
@@ -969,12 +925,7 @@ impl Prover {
 
         // commit to split quotient polynomial
         let [t_low_comm, t_mid_comm, t_high_comm, t_fourth_comm] = self
-            .commit_polynomials([
-                &t_low_poly,
-                &t_mid_poly,
-                &t_high_poly,
-                &t_fourth_poly,
-            ])?;
+            .commit([&t_low_poly, &t_mid_poly, &t_high_poly, &t_fourth_poly])?;
         #[cfg(feature = "std")]
         let t_quot_msm = t_start.map(|_| std::time::Instant::now());
 
@@ -1141,10 +1092,8 @@ impl Prover {
         let (aggregate_witness, shifted_aggregate_witness) =
             (build_w_z(), build_w_zw());
 
-        let [w_z_chall_comm, w_z_chall_w_comm] = self.commit_polynomials([
-            &aggregate_witness,
-            &shifted_aggregate_witness,
-        ])?;
+        let [w_z_chall_comm, w_z_chall_w_comm] =
+            self.commit([&aggregate_witness, &shifted_aggregate_witness])?;
 
         #[cfg(feature = "std")]
         if let (

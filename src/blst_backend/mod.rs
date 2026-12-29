@@ -11,9 +11,13 @@
 //! conversion preserves bit-exact compatibility with `dusk-bls12_381` and
 //! Dusk PLONK V3 proofs.
 
+mod commit;
+mod fp_vector;
+mod g1_fft;
 mod msm;
-mod msm_affine;
-mod msm_lagrange;
+mod msm_table;
+#[cfg(target_arch = "x86_64")]
+mod simd;
 mod verify;
 
 #[cfg(test)]
@@ -32,10 +36,11 @@ use blst::{
     blst_p2_affine, blst_p2_uncompress, blst_precompute_lines, blst_scalar,
     blst_scalar_from_fr,
 };
+pub(crate) use commit::CommitTables;
 use dusk_bls12_381::{BlsScalar, G1Affine, G2Affine};
-pub(crate) use msm::{msm_g1, msm_g1_batch, msm_g1_variable_base};
-pub(crate) use msm_affine::msm_g1_batch_affine;
-pub(crate) use msm_lagrange::{g1_ifft_blst, msm_g1_lagrange_batch};
+pub(crate) use msm::msm_g1_variable_base;
+#[cfg(test)]
+pub(crate) use msm::{msm_g1, msm_g1_batch};
 use rayon::prelude::*;
 #[cfg(test)]
 pub(crate) use verify::verify_pairing_lines;
@@ -52,8 +57,6 @@ const SCALAR_BYTES: usize = 32;
 
 std::thread_local! {
     static PIPPENGER_SCRATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-    static AFFINE_SCRATCH: RefCell<msm_affine::AffinePippengerScratch> =
-        RefCell::new(msm_affine::AffinePippengerScratch::default());
 }
 
 /// `1` in BLS12-381 `Fp` Montgomery form (`R = 2^384 mod p`), used as a safe
@@ -208,6 +211,20 @@ pub(crate) fn blst_p1_to_g1_affine(point: &blst_p1) -> G1Affine {
     // SAFETY: valid input and output pointers.
     unsafe { blst_p1_to_affine(&mut affine, point) };
     blst_p1_affine_to_g1(&affine)
+}
+
+/// Normalize Jacobian points with one inversion per call.
+fn normalize_into(points: &[blst_p1], out: &mut [blst_p1_affine]) {
+    assert_eq!(points.len(), out.len());
+    if points.is_empty() {
+        return;
+    }
+    let ptrs: [*const blst_p1; 2] = [points.as_ptr(), ptr::null()];
+    // SAFETY: `ptrs` denotes one contiguous array of `points.len()` elements,
+    // and `out` has room for as many.
+    unsafe {
+        blst_p1s_to_affine(out.as_mut_ptr(), ptrs.as_ptr(), points.len());
+    }
 }
 
 /// Batch-normalize `K` Jacobian `blst_p1` points into `G1Affine` using a single

@@ -11,6 +11,10 @@ use ff::Field;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+use super::commit::PROOFS_BEFORE_WIRE_TABLE;
+use super::fp_vector::{Engine, FpVector, Point, with_vector};
+use super::g1_fft::fft;
+use super::msm_table::{MsmTable, import_all};
 use super::verify::{
     GLV_X_SQ_HI, GLV_X_SQ_LO, glv_straus_blst, msm_variable_base_proj,
 };
@@ -143,127 +147,73 @@ fn blst_pairing_matches_reference_including_identities() {
 }
 
 #[test]
-fn blst_lagrange_msm_matches_monomial() {
+fn wire_commitments_match_polynomial_commitments() {
     let mut rng = StdRng::seed_from_u64(0x1a6e_0001);
-    for log_n in [2u32, 6, 8, 11] {
-        let n = 1usize << log_n;
+    let edges: Vec<BlsScalar> =
+        [0, 1, 2, 15, 16, 32767, 32768, (1 << 63) - 1, 1 << 63]
+            .into_iter()
+            .flat_map(|e| [BlsScalar::from(e), -BlsScalar::from(e)])
+            .collect();
+    for n in [4usize, 64, 2048] {
         let domain = EvaluationDomain::new(n).unwrap();
-        let tau = BlsScalar::random(&mut rng);
-        let mut pow = BlsScalar::one();
-        let mut powers_g1 = Vec::with_capacity(n + 4);
-        for _ in 0..n + 4 {
-            powers_g1.push(G1Affine::from(G1Projective::generator() * pow));
-            pow *= tau;
-        }
-        let mono = g1_affines_to_blst(&powers_g1);
-        let lagr = g1_ifft_blst(&mono[..n], &domain);
-
-        // Mix every scalar bucket class: 0, ±1, ±2..±15, ±16..±32767,
-        // ±(2^63-1), 2^63, and full random 255-bit field elements.
-        let edge_vals = [
-            BlsScalar::zero(),
-            BlsScalar::one(),
-            -BlsScalar::one(),
-            BlsScalar::from(2u64),
-            -BlsScalar::from(2u64),
-            BlsScalar::from(15u64),
-            -BlsScalar::from(15u64),
-            BlsScalar::from(16u64),
-            -BlsScalar::from(16u64),
-            BlsScalar::from(32767u64),
-            -BlsScalar::from(32767u64),
-            BlsScalar::from(32768u64),
-            -BlsScalar::from(32768u64),
-            BlsScalar::from((1u64 << 63) - 1),
-            -BlsScalar::from((1u64 << 63) - 1),
-            BlsScalar::from(1u64 << 63),
-            -BlsScalar::from(1u64 << 63),
-        ];
-
-        let mut w0 = vec![BlsScalar::zero(); n];
-        let mut w1 = vec![BlsScalar::zero(); n];
-        let mut w2 = vec![BlsScalar::zero(); n];
-        let mut w3 = vec![BlsScalar::zero(); n];
-        for i in 0..n {
-            w0[i] = edge_vals[i % edge_vals.len()];
-            w1[i] = if i % 3 == 0 {
-                BlsScalar::random(&mut rng)
-            } else {
-                BlsScalar::from((i % 7) as u64)
-            };
-            w2[i] = BlsScalar::zero();
-            w3[i] = BlsScalar::random(&mut rng);
-        }
-
-        let b0: [BlsScalar; 3] =
-            core::array::from_fn(|_| BlsScalar::random(&mut rng));
-        let b1: [BlsScalar; 3] =
-            core::array::from_fn(|_| BlsScalar::random(&mut rng));
-        let b2: [BlsScalar; 2] =
-            core::array::from_fn(|_| BlsScalar::random(&mut rng));
-        let b3: [BlsScalar; 3] =
-            core::array::from_fn(|_| BlsScalar::random(&mut rng));
-
-        let blind = |evals: &[BlsScalar], blinders: &[BlsScalar]| {
-            let mut coeffs = domain.ifft(evals);
-            for (j, &b) in blinders.iter().enumerate() {
-                coeffs[j] -= b;
-                coeffs.push(b);
-            }
-            coeffs
+        let powers = kzg_powers(BlsScalar::random(&mut rng), n + 6);
+        let mut random = |len: usize| -> Vec<BlsScalar> {
+            (0..len).map(|_| BlsScalar::random(&mut rng)).collect()
         };
-        let p0 = blind(&w0, &b0);
-        let p1 = blind(&w1, &b1);
-        let p2 = blind(&w2, &b2);
-        let p3 = blind(&w3, &b3);
 
-        let expected = msm_g1_batch(&mono, [&p0, &p1, &p2, &p3]);
-        let got = msm_g1_lagrange_batch(
-            &lagr,
-            &mono,
-            [&w0, &w1, &w2, &w3],
-            [&b0[..], &b1[..], &b2[..], &b3[..]],
-        );
-        assert_eq!(got, expected, "lagrange mismatch log_n={log_n}");
+        // Dense, small and mixed witnesses with three or two blinders.
+        let mut mixed = random(n);
+        for (i, value) in mixed.iter_mut().enumerate() {
+            if i % 3 != 0 {
+                *value = edges[i % edges.len()];
+            }
+        }
+        let small = (0..n).map(|i| edges[i % edges.len()]).collect();
+        let evaluations = [random(n), small, mixed, vec![BlsScalar::zero(); n]];
+        let blinders = [random(3), random(3), random(2), random(3)];
+        let polynomials: [Vec<BlsScalar>; 4] = core::array::from_fn(|i| {
+            let mut polynomial = domain.ifft(&evaluations[i]);
+            for (j, b) in blinders[i].iter().enumerate() {
+                polynomial[j] -= b;
+                polynomial.push(*b);
+            }
+            polynomial
+        });
+        let wires: [Vec<BlsScalar>; 4] = core::array::from_fn(|i| {
+            [&evaluations[i][..], &blinders[i]].concat()
+        });
+
+        let polynomials = polynomials.each_ref().map(Vec::as_slice);
+        let wires = wires.each_ref().map(Vec::as_slice);
+        let expected = polynomials
+            .map(|p| G1Affine::from(msm_variable_base(&powers[..p.len()], p)));
+        let tables = CommitTables::default();
+        assert_eq!(tables.commit(&powers, polynomials), Some(expected));
+        for _ in 0..PROOFS_BEFORE_WIRE_TABLE {
+            assert_eq!(tables.commit_wires(&powers, &domain, wires), None);
+        }
+        for _ in 0..2 {
+            let got = tables.commit_wires(&powers, &domain, wires);
+            assert_eq!(got, Some(expected), "{n} gates");
+        }
     }
 }
 
 #[test]
-fn blst_batched_affine_msm_matches_pippenger_including_collisions() {
-    let mut rng = StdRng::seed_from_u64(0xaff1_0001);
-    for n in [64usize, 257, 1024, 4096] {
-        let mut pts: Vec<G1Affine> = (0..n)
-            .map(|_| {
-                G1Affine::from(
-                    G1Projective::generator() * BlsScalar::random(&mut rng),
-                )
-            })
-            .collect();
-        // Inject repeated bases and identity points to exercise doubling
-        // (`P + P`) and cancellation (`P + (-P)`) edge cases in affine
-        // batching!
-        pts[1] = pts[0];
-        pts[2] = pts[0];
-        pts[3] = G1Affine::identity();
+fn degenerate_powers_are_left_to_the_caller() {
+    let domain = EvaluationDomain::new(8).unwrap();
+    let ones = [BlsScalar::one(); 8];
 
-        let mut s0: Vec<BlsScalar> =
-            (0..n).map(|_| BlsScalar::random(&mut rng)).collect();
-        let mut s1: Vec<BlsScalar> =
-            (0..n).map(|_| BlsScalar::random(&mut rng)).collect();
-        // Force exact doubling (`s[0] == s[1]`) and exact cancellation
-        // (`s[2] == -s[0]`) on identical base `pts[0]`.
-        s0[1] = s0[0];
-        s0[2] = -s0[0];
-        s1[0] = BlsScalar::one();
-        s1[1] = BlsScalar::one();
-        s1[2] = -BlsScalar::one();
+    // `[τ^i]` is infinity for every `i > 0`.
+    let powers = kzg_powers(BlsScalar::zero(), 14);
+    assert_eq!(CommitTables::default().commit(&powers, [&ones]), None);
 
-        let blst_pts = g1_affines_to_blst(&pts);
-        let expected = msm_g1_batch(&blst_pts, [&s0, &s1]);
-        for w in [None, Some(8), Some(11), Some(13)] {
-            let got = msm_g1_batch_affine(&blst_pts, [&s0, &s1], w);
-            assert_eq!(got, expected, "n={n}, w={w:?}");
-        }
+    // `[L_i(τ)]` is infinity for every `i` but one.
+    let powers = kzg_powers(domain.group_gen, 14);
+    let tables = CommitTables::default();
+    assert!(tables.commit(&powers, [&ones]).is_some());
+    for _ in 0..=PROOFS_BEFORE_WIRE_TABLE {
+        assert_eq!(tables.commit_wires(&powers, &domain, [&ones]), None);
     }
 }
 
@@ -506,35 +456,294 @@ fn blst_pipelined_verify_matches_split() {
     ));
 }
 
+fn random_points(rng: &mut StdRng, n: usize) -> Vec<G1Affine> {
+    // A random walk is as good as independent points here, and faster.
+    let step = G1Projective::generator() * BlsScalar::random(&mut *rng);
+    let mut p = G1Projective::generator() * BlsScalar::random(&mut *rng);
+    let walk: Vec<_> = (0..n)
+        .map(|_| {
+            p += step;
+            p
+        })
+        .collect();
+    let mut out = vec![G1Affine::identity(); n];
+    G1Projective::batch_normalize(&walk, &mut out);
+    out
+}
+
 #[test]
-fn blst_batched_affine_explicit_cancellation_and_doubling() {
-    let mut rng = StdRng::seed_from_u64(0xca0c_e101);
-    for n in [1024usize, 4096] {
-        let mut pts: Vec<G1Affine> = (0..n)
-            .map(|_| {
-                G1Affine::from(
-                    G1Projective::generator() * BlsScalar::random(&mut rng),
-                )
-            })
-            .collect();
-        let mut scs: Vec<BlsScalar> =
+fn table_msm_matches_reference_for_every_engine_and_shape() {
+    let mut rng = StdRng::seed_from_u64(0x7ab1_0001);
+    let x_sq = BlsScalar::from_raw([GLV_X_SQ_LO, GLV_X_SQ_HI, 0, 0]);
+    let mut edges = vec![BlsScalar::zero(), BlsScalar::one(), x_sq];
+    // Scalars whose GLV halves sit at the rounding and sign boundaries, and
+    // digits at the signed-window boundaries.
+    let half = BlsScalar::from(2).invert().unwrap();
+    edges.extend([x_sq * half, x_sq * x_sq * half, x_sq * x_sq]);
+    edges.extend((1..18).map(|k| BlsScalar::from(1u64 << (3 * k))));
+    let near: Vec<_> = edges
+        .iter()
+        .flat_map(|e| [*e, e + BlsScalar::one(), e - BlsScalar::one(), -e])
+        .collect();
+
+    for n in [1usize, 2, 31, 300, 2100] {
+        let mut points = random_points(&mut rng, n);
+        let mut dense: Vec<_> =
             (0..n).map(|_| BlsScalar::random(&mut rng)).collect();
-        // Pair `pts[2*k]` and `-pts[2*k]` with identical scalars so they land
-        // in the exact same bucket and exercise true `P + (-P)` cancellation,
-        // and pair identical bases with identical scalars for true `P + P`.
-        for k in 0..32 {
-            pts[2 * k + 1] = -pts[2 * k];
-            scs[2 * k + 1] = scs[2 * k];
+        for (d, e) in dense.iter_mut().zip(&near) {
+            *d = *e;
         }
-        for k in 32..64 {
-            pts[2 * k + 1] = pts[2 * k];
-            scs[2 * k + 1] = scs[2 * k];
+        // Equal and opposite points in the same buckets force the doubling,
+        // cancellation and infinity paths.
+        let mut repeated = dense.clone();
+        if n > 200 {
+            for k in 0..40 {
+                points[100 + k] = points[99];
+                repeated[100 + k] = BlsScalar::from(3);
+                points[140 + k] = -points[99];
+                repeated[140 + k] = BlsScalar::from(3);
+            }
+            repeated[99] = BlsScalar::from(3);
         }
-        let blst_pts = g1_affines_to_blst(&pts);
-        let expected = G1Affine::from(msm_variable_base(&pts, &scs));
-        for w in [None, Some(10), Some(12), Some(13)] {
-            let [got] = msm_g1_batch_affine(&blst_pts, [&scs[..]], w);
-            assert_eq!(got, expected, "cancellation mismatch n={n} w={w:?}");
+        let skewed: Vec<_> =
+            (0..n).map(|i| BlsScalar::from((i % 3) as u64)).collect();
+        let cancelled: Vec<_> = (0..n)
+            .map(|i| BlsScalar::from(u64::from((100..180).contains(&i))))
+            .collect();
+        let short = &dense[..n / 2];
+        let polys = [&dense[..], &repeated, &skewed, &cancelled, short, &[]];
+        let expected = polys
+            .map(|p| G1Affine::from(msm_variable_base(&points[..p.len()], p)));
+
+        let bases = g1_affines_to_blst(&points);
+        for engine in Engine::available() {
+            for (window, copies) in [(5, 1), (8, 16), (11, 3), (13, 2), (16, 8)]
+            {
+                let table =
+                    MsmTable::new(engine, &bases, window, copies).unwrap();
+                let got = table.msm(polys);
+                for (k, (g, e)) in got.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        blst_p1_to_g1_affine(g),
+                        *e,
+                        "{engine:?} n={n} w={window} c={copies} poly={k}"
+                    );
+                }
+            }
         }
     }
+
+    let mut bases = g1_affines_to_blst(&random_points(&mut rng, 3));
+    bases[1] = blst_p1_affine::default();
+    for engine in Engine::available() {
+        assert!(MsmTable::new(engine, &bases, 8, 1).is_none());
+    }
+}
+
+/// `cargo test --release table_msm_timing -- --ignored --nocapture`
+#[test]
+#[ignore = "timing"]
+fn table_msm_timing() {
+    use std::time::Instant;
+    let env = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let mut rng = StdRng::seed_from_u64(0x7ab1_0002);
+    let max = 1usize << env("LOG_MAX", 16);
+    let points = g1_affines_to_blst(&random_points(&mut rng, max));
+    let polys: [Vec<BlsScalar>; 4] = core::array::from_fn(|_| {
+        (0..max).map(|_| BlsScalar::random(&mut rng)).collect()
+    });
+    let fastest = |f: &mut dyn FnMut()| {
+        f();
+        let t: Vec<f64> = (0..env("ITERS", 9))
+            .map(|_| {
+                let t = Instant::now();
+                f();
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        t.into_iter().fold(f64::MAX, f64::min)
+    };
+    for log_n in env("LOG_MIN", 12)..=env("LOG_MAX", 16) {
+        let n = 1usize << log_n;
+        let p: [&[BlsScalar]; 4] = core::array::from_fn(|i| &polys[i][..n]);
+        if env("OLD", 1) == 1 {
+            let one = fastest(&mut || {
+                core::hint::black_box(msm_g1_batch(&points[..n], [p[0]]));
+            });
+            let four = fastest(&mut || {
+                core::hint::black_box(msm_g1_batch(&points[..n], p));
+            });
+            println!("2^{log_n} current: 1x {one:7.2} ms, 4x {four:7.2} ms");
+        }
+        for engine in Engine::available().rev().take(env("ENGINES", 9)) {
+            if env("FFT", 1) == 1 {
+                let roots =
+                    EvaluationDomain::new(n).unwrap().precompute_ifft_roots();
+                let ms = with_vector!(engine, f => {
+                    let points = import_all(f, &points[..n]);
+                    fastest(&mut || {
+                        core::hint::black_box(fft(f, &points, &roots));
+                    })
+                });
+                println!("2^{log_n} {engine:?} fft {ms:7.2} ms");
+            }
+            for window in env("W_MIN", 13)..=env("W_MAX", 16) {
+                let windows = 128usize.div_ceil(window);
+                for sets in [1, 2, 4] {
+                    if sets > env("SETS", 1) {
+                        continue;
+                    }
+                    let copies = windows.div_ceil(sets);
+                    let t = Instant::now();
+                    let table =
+                        MsmTable::new(engine, &points[..n], window, copies)
+                            .unwrap();
+                    let build = t.elapsed().as_secs_f64() * 1e3;
+                    let one = fastest(&mut || {
+                        core::hint::black_box(table.msm([p[0]]));
+                    });
+                    let four = fastest(&mut || {
+                        core::hint::black_box(table.msm(p));
+                    });
+                    println!(
+                        "2^{log_n} {engine:?} w={window} copies={copies}: \
+                         1x {one:7.2} ms, 4x {four:7.2} ms, build {build:7.2} ms"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `[scalars[i]] G` for each `i`, and the same in the memory form of `F`.
+fn multiples_of_g<F: FpVector>(f: F, scalars: &[BlsScalar]) -> Vec<Point> {
+    let points: Vec<G1Affine> = scalars
+        .par_iter()
+        .map(|s| G1Affine::from(G1Projective::generator() * s))
+        .collect();
+    import_all(f, &g1_affines_to_blst(&points))
+}
+
+fn powers_of(tau: BlsScalar, n: usize) -> Vec<BlsScalar> {
+    crate::util::powers_of(&tau, n - 1)
+}
+
+/// `[tau^i] G` for each `i < n`.
+fn kzg_powers(tau: BlsScalar, n: usize) -> Vec<G1Affine> {
+    powers_of(tau, n)
+        .iter()
+        .map(|s| G1Affine::from(G1Projective::generator() * s))
+        .collect()
+}
+
+#[test]
+fn g1_fft_matches_scalar_fft_for_every_engine() {
+    fn check<F: FpVector>(f: F, tau: BlsScalar, n: usize) {
+        let domain = EvaluationDomain::new(n).unwrap();
+        let powers = powers_of(tau, n);
+        let roots = domain.precompute_ifft_roots();
+        let got = fft(f, &multiples_of_g(f, &powers), &roots).unwrap();
+
+        // The transform leaves out the factor `1 / n`.
+        let expected: Vec<BlsScalar> = domain
+            .ifft(&powers)
+            .into_iter()
+            .map(|s| s * BlsScalar::from(n as u64))
+            .collect();
+        let expected = multiples_of_g(f, &expected);
+        for (i, (got, expected)) in got.iter().zip(&expected).enumerate() {
+            let (got, expected) = (got.export::<F>(), expected.export::<F>());
+            assert_eq!(got, expected, "{n} points, output {i}");
+        }
+    }
+
+    let mut rng = StdRng::seed_from_u64(0x7ab1_0003);
+    for engine in Engine::available() {
+        // Runs of butterflies that are smaller, equal to and larger than a
+        // task, and partial vectors.
+        for n in [1, 2, 4, 8, 64, 1024, 4096] {
+            let tau = BlsScalar::random(&mut rng);
+            with_vector!(engine, f => check(f, tau, n));
+        }
+    }
+}
+
+#[test]
+fn g1_fft_rejects_degenerate_points() {
+    fn check<F: FpVector>(f: F, n: usize) {
+        let domain = EvaluationDomain::new(n).unwrap();
+        let roots = domain.precompute_ifft_roots();
+        for tau in [BlsScalar::one(), domain.group_gen] {
+            let points = multiples_of_g(f, &powers_of(tau, n));
+            assert!(fft(f, &points, &roots).is_none());
+        }
+    }
+
+    for engine in Engine::available() {
+        with_vector!(engine, f => check(f, 64));
+    }
+}
+
+#[test]
+#[ignore = "timing"]
+fn verifier_component_timing() {
+    use std::time::Instant;
+
+    let mut rng = StdRng::seed_from_u64(0x7ab1_0004);
+    let points = random_points(&mut rng, 32);
+    let scalars: Vec<BlsScalar> =
+        (0..32).map(|_| BlsScalar::random(&mut rng)).collect();
+    let fixed: &[G1Affine; STATIC_POINT_COUNT] =
+        points[..16].try_into().unwrap();
+    let fixed_scalars: &[BlsScalar; STATIC_POINT_COUNT] =
+        scalars[..16].try_into().unwrap();
+    let table = BlstStaticVerifierTable::new(fixed);
+    let blst_points = g1_affines_to_blst(&points);
+    let bytes = scalars_to_le_bytes_vec(&scalars);
+    let lines = precompute_g2_lines(&G2Affine::generator());
+    let mut ml = blst::blst_fp12::default();
+    let ml_ptr = &raw mut ml;
+
+    let time = |name: &str, f: &mut dyn FnMut()| {
+        let mut best = f64::MAX;
+        for _ in 0..200 {
+            let t = Instant::now();
+            f();
+            best = best.min(t.elapsed().as_secs_f64() * 1e6);
+        }
+        println!("{name:24} {best:7.1} us");
+    };
+    time("static comb (16)", &mut || {
+        core::hint::black_box(table.eval_serial(fixed_scalars));
+    });
+    time("GLV Straus (11)", &mut || {
+        core::hint::black_box(glv_straus_blst(
+            &blst_points[..11],
+            &bytes[..11 * 32],
+        ));
+    });
+    time("GLV Straus (1)", &mut || {
+        core::hint::black_box(glv_straus_blst(&blst_points[..1], &bytes[..32]));
+    });
+    time("Miller loop", &mut || unsafe {
+        blst::blst_miller_loop_lines(ml_ptr, lines.as_ptr(), &blst_points[0]);
+    });
+    time("final verify", &mut || unsafe {
+        core::hint::black_box(blst::blst_fp12_finalverify(ml_ptr, ml_ptr));
+    });
+    time("G1 decode", &mut || {
+        let _ = core::hint::black_box(decode_g1_compressed(
+            &points[0].to_compressed(),
+        ));
+    });
+    time("G1 uncompress only", &mut || unsafe {
+        let mut p = blst_p1_affine::default();
+        blst_p1_uncompress(&mut p, points[0].to_compressed().as_ptr());
+        core::hint::black_box(p);
+    });
 }
