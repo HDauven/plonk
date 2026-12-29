@@ -9,11 +9,10 @@ use alloc::vec::Vec;
 use constants::{K1, K2, K3};
 use dusk_bls12_381::BlsScalar;
 use hashbrown::HashMap;
-#[cfg(feature = "std")]
-use rayon::prelude::*;
 
 use crate::composer::{WireData, Witness};
 use crate::fft::{EvaluationDomain, Polynomial};
+#[cfg(any(test, not(feature = "std")))]
 use crate::util::batch_inversion_with_scratch;
 
 pub(crate) mod constants;
@@ -210,6 +209,8 @@ impl Permutation {
         ]
     }
 
+    /// Computes the evaluations of the permutation polynomial.
+    #[cfg(any(test, not(feature = "std")))]
     pub(crate) fn compute_permutation_vec(
         &self,
         domain: &EvaluationDomain,
@@ -280,41 +281,12 @@ impl Permutation {
                 }
             };
 
-        #[cfg(feature = "std")]
-        if n >= PERM_CHUNK_SIZE * 2 && rayon::current_num_threads() > 1 {
-            ratios
-                .par_chunks_mut(PERM_CHUNK_SIZE)
-                .enumerate()
-                .for_each_init(
-                    || {
-                        (
-                            Vec::with_capacity(PERM_CHUNK_SIZE),
-                            Vec::with_capacity(PERM_CHUNK_SIZE),
-                        )
-                    },
-                    |(denoms, prod), (chunk_idx, out_chunk)| {
-                        process_chunk(chunk_idx, out_chunk, denoms, prod);
-                    },
-                );
-        } else {
-            let mut denoms = Vec::with_capacity(PERM_CHUNK_SIZE.min(n));
-            let mut prod = Vec::with_capacity(PERM_CHUNK_SIZE.min(n));
-            for (chunk_idx, out_chunk) in
-                ratios.chunks_mut(PERM_CHUNK_SIZE).enumerate()
-            {
-                process_chunk(chunk_idx, out_chunk, &mut denoms, &mut prod);
-            }
-        }
-
-        #[cfg(not(feature = "std"))]
+        let mut denoms = Vec::with_capacity(PERM_CHUNK_SIZE.min(n));
+        let mut prod = Vec::with_capacity(PERM_CHUNK_SIZE.min(n));
+        for (chunk_idx, out_chunk) in
+            ratios.chunks_mut(PERM_CHUNK_SIZE).enumerate()
         {
-            let mut denoms = Vec::with_capacity(PERM_CHUNK_SIZE.min(n));
-            let mut prod = Vec::with_capacity(PERM_CHUNK_SIZE.min(n));
-            for (chunk_idx, out_chunk) in
-                ratios.chunks_mut(PERM_CHUNK_SIZE).enumerate()
-            {
-                process_chunk(chunk_idx, out_chunk, &mut denoms, &mut prod);
-            }
+            process_chunk(chunk_idx, out_chunk, &mut denoms, &mut prod);
         }
 
         // Prefix product in place: `permutation[0] = 1`,

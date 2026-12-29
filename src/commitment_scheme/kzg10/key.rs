@@ -399,71 +399,17 @@ impl CommitKey {
 
     /// Computes a single witness for multiple polynomials at the same point, by
     /// taking a random linear combination of the individual witnesses.
-    /// We apply the same optimization mentioned in when computing each witness;
-    /// removing f(z).
+    #[cfg(test)]
     pub(crate) fn compute_aggregate_witness(
         polynomials: &[&Polynomial],
         point: &BlsScalar,
         v_challenge: &BlsScalar,
     ) -> Polynomial {
-        if polynomials.is_empty() {
-            return Polynomial::zero();
-        }
-
-        let max_len = polynomials.iter().map(|poly| poly.len()).max().unwrap();
-        if max_len == 0 {
-            return Polynomial::zero();
-        }
-
-        let powers = util::powers_of(v_challenge, polynomials.len() - 1);
-        let mut coefficients = vec![BlsScalar::zero(); max_len];
-
-        #[cfg(feature = "std")]
-        {
-            let raw_terms: Vec<(BlsScalar, &[BlsScalar])> = powers
-                .iter()
-                .zip(polynomials.iter())
-                .map(|(&p, poly)| (p, &poly[..]))
-                .collect();
-            const PARALLEL_AGG_MIN_LEN: usize = 1 << 12;
-            const AGG_CHUNK_SIZE: usize = 512;
-            if max_len >= PARALLEL_AGG_MIN_LEN
-                && rayon::current_num_threads() > 1
-            {
-                use rayon::prelude::*;
-
-                coefficients
-                    .par_chunks_mut(AGG_CHUNK_SIZE)
-                    .enumerate()
-                    .for_each(|(chunk_idx, out_chunk)| {
-                        crate::fast_fr::poly_lincomb_chunk_fast(
-                            &raw_terms,
-                            chunk_idx * AGG_CHUNK_SIZE,
-                            out_chunk,
-                        );
-                    });
-            } else {
-                crate::fast_fr::poly_lincomb_chunk_fast(
-                    &raw_terms,
-                    0,
-                    &mut coefficients,
-                );
-            }
-            Polynomial::from_coefficients_vec(coefficients).ruffini(*point)
-        }
-
-        #[cfg(not(feature = "std"))]
-        {
-            for (polynomial, power) in polynomials.iter().zip(&powers) {
-                for (coefficient, term) in
-                    coefficients.iter_mut().zip(polynomial.iter())
-                {
-                    *coefficient += *term * power;
-                }
-            }
-
-            Polynomial::from_coefficients_vec(coefficients).ruffini(*point)
-        }
+        let terms: Vec<_> = util::powers_of(v_challenge, polynomials.len())
+            .into_iter()
+            .zip(polynomials.iter().copied())
+            .collect();
+        Polynomial::divide_combination(&terms, point).0
     }
 }
 

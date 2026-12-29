@@ -70,6 +70,12 @@ if #[cfg(feature = "alloc")] {
     mod compiler;
     mod composer;
     pub(crate) mod fast_fr;
+    #[cfg(feature = "std")]
+    mod fr_fft;
+    #[cfg(feature = "std")]
+    mod fr_poly;
+    #[cfg(feature = "std")]
+    mod fr_vector;
     mod runtime;
     mod util;
     mod transcript;
@@ -80,8 +86,8 @@ if #[cfg(feature = "alloc")] {
 pub(crate) mod blst_backend;
 #[cfg(feature = "debug")]
 pub(crate) mod debugger;
-#[cfg(feature = "std")]
-pub(crate) mod fast_quotient;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod simd;
 
 #[cfg(feature = "rkyv-impl")]
 mod archive;

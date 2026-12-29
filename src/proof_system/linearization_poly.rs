@@ -20,7 +20,7 @@ use crate::archive::{InvalidArchive, check_fields, unarchive};
 #[cfg(feature = "alloc")]
 use crate::{
     fft::{EvaluationDomain, Polynomial},
-    proof_system::{ProverKey, proof},
+    proof_system::ProverKey,
 };
 
 /// Subset of all of the evaluations. These evaluations
@@ -201,20 +201,40 @@ impl Serializable<{ 15 * BlsScalar::SIZE }> for ProofEvaluations {
     }
 }
 
-/// Compute the linearization polynomial.
+impl ProofEvaluations {
+    /// The part of the linearization that is known from the evaluations: its
+    /// polynomial has the value of this, negated, at the evaluation point.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn linearization_constant(
+        &self,
+        l1_eval: &BlsScalar,
+        pi_eval: &BlsScalar,
+        alpha: &BlsScalar,
+        beta: &BlsScalar,
+        gamma: &BlsScalar,
+    ) -> BlsScalar {
+        pi_eval
+            - l1_eval * alpha.square()
+            - alpha
+                * (self.a_eval + beta * self.s_sigma_1_eval + gamma)
+                * (self.b_eval + beta * self.s_sigma_2_eval + gamma)
+                * (self.c_eval + beta * self.s_sigma_3_eval + gamma)
+                * (self.d_eval + gamma)
+                * self.z_eval
+    }
+}
+
+/// The polynomials that make up the linearization polynomial, and the factor of
+/// each. `t_polys` are the chunks of the quotient.
 #[cfg(feature = "alloc")]
-pub(crate) fn compute(
-    prover_key: &ProverKey,
+pub(crate) fn terms<'a>(
+    prover_key: &'a ProverKey,
     challenges: &LinearizationChallenges,
-    z_poly: &Polynomial,
+    z_poly: &'a Polynomial,
     evaluations: &ProofEvaluations,
     domain: &EvaluationDomain,
-    t_low_poly: &Polynomial,
-    t_mid_poly: &Polynomial,
-    t_high_poly: &Polynomial,
-    t_fourth_poly: &Polynomial,
-    pub_inputs: &[BlsScalar],
-) -> Polynomial {
+    t_polys: [&'a Polynomial; 4],
+) -> [(BlsScalar, &'a Polynomial); 16] {
     use crate::proof_system::widget::ecc::curve_addition::ProverKey as CurveAddProverKey;
     use crate::proof_system::widget::ecc::scalar_mul::fixed_base::ProverKey as FixedBaseProverKey;
     use crate::proof_system::widget::logic::ProverKey as LogicProverKey;
@@ -282,13 +302,7 @@ pub(crate) fn compute(
     let t_high_scalar = z_h_eval * z_two_n;
     let t_fourth_scalar = z_h_eval * z_three_n;
 
-    let pi_eval = proof::alloc::compute_barycentric_eval(
-        pub_inputs,
-        &challenges.z,
-        domain,
-    );
-
-    let terms: [(BlsScalar, &Polynomial); 16] = [
+    [
         (arith_q_m, &prover_key.arithmetic.q_m.0),
         (arith_q_l, &prover_key.arithmetic.q_l.0),
         (arith_q_r, &prover_key.arithmetic.q_r.0),
@@ -301,65 +315,36 @@ pub(crate) fn compute(
         (var_scalar, &prover_key.variable_base.q_variable_group_add.0),
         (z_poly_scalar, z_poly),
         (s_sigma_4_scalar, &prover_key.permutation.s_sigma_4.0),
-        (t_low_scalar, t_low_poly),
-        (t_mid_scalar, t_mid_poly),
-        (t_high_scalar, t_high_poly),
-        (t_fourth_scalar, t_fourth_poly),
-    ];
+        (t_low_scalar, t_polys[0]),
+        (t_mid_scalar, t_polys[1]),
+        (t_high_scalar, t_polys[2]),
+        (t_fourth_scalar, t_polys[3]),
+    ]
+}
 
-    let max_len = terms
-        .iter()
-        .filter(|(scalar, poly)| {
-            *scalar != BlsScalar::zero() && !poly.is_zero()
-        })
-        .map(|(_, poly)| poly.len())
-        .max()
-        .unwrap_or(0)
-        .max(usize::from(pi_eval != BlsScalar::zero()));
-
-    if max_len == 0 {
-        return Polynomial::zero();
-    }
-
-    let mut coeffs = vec![BlsScalar::zero(); max_len];
-
-    #[cfg(feature = "std")]
+/// Compute the linearization polynomial.
+#[cfg(all(test, feature = "alloc"))]
+pub(crate) fn compute(
+    prover_key: &ProverKey,
+    challenges: &LinearizationChallenges,
+    z_poly: &Polynomial,
+    evaluations: &ProofEvaluations,
+    domain: &EvaluationDomain,
+    t_polys: [&Polynomial; 4],
+    pub_inputs: &[BlsScalar],
+) -> Polynomial {
+    let pi_eval = crate::proof_system::proof::alloc::compute_barycentric_eval(
+        pub_inputs,
+        &challenges.z,
+        domain,
+    );
+    let mut sum = Polynomial::from_coefficients_vec(vec![pi_eval]);
+    for (factor, polynomial) in
+        terms(prover_key, challenges, z_poly, evaluations, domain, t_polys)
     {
-        let raw_terms: [(BlsScalar, &[BlsScalar]); 16] =
-            terms.map(|(s, p)| (s, &p[..]));
-        const PARALLEL_LIN_MIN_LEN: usize = 1 << 12;
-        const LIN_CHUNK_SIZE: usize = 512;
-        if max_len >= PARALLEL_LIN_MIN_LEN && rayon::current_num_threads() > 1 {
-            use rayon::prelude::*;
-
-            coeffs.par_chunks_mut(LIN_CHUNK_SIZE).enumerate().for_each(
-                |(chunk_idx, out_chunk)| {
-                    crate::fast_fr::poly_lincomb_chunk_fast(
-                        &raw_terms,
-                        chunk_idx * LIN_CHUNK_SIZE,
-                        out_chunk,
-                    );
-                },
-            );
-        } else {
-            crate::fast_fr::poly_lincomb_chunk_fast(&raw_terms, 0, &mut coeffs);
-        }
+        sum += (factor, polynomial);
     }
-
-    #[cfg(not(feature = "std"))]
-    {
-        for (scalar, poly) in &terms {
-            if *scalar == BlsScalar::zero() {
-                continue;
-            }
-            for (dst, src) in coeffs.iter_mut().zip(poly.iter()) {
-                *dst += *src * scalar;
-            }
-        }
-    }
-
-    coeffs[0] += pi_eval;
-    Polynomial::from_coefficients_vec(coeffs)
+    sum
 }
 
 #[cfg(test)]
@@ -373,115 +358,5 @@ mod evaluations_tests {
         let obtained_evals = ProofEvaluations::from_slice(&bytes)
             .expect("Deserialization error");
         assert_eq!(proof_evals.to_bytes(), obtained_evals.to_bytes())
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn fused_linearization_matches_parallel_and_handles_unequal_lengths() {
-        use rand::SeedableRng;
-        use rand::rngs::StdRng;
-
-        use crate::error::Error;
-        use crate::prelude::{
-            Circuit, Compiler, Composer, Constraint, PublicParameters,
-        };
-
-        #[derive(Default)]
-        struct LargeCircuit;
-
-        impl Circuit for LargeCircuit {
-            fn circuit(&self, composer: &mut Composer) -> Result<(), Error> {
-                let a = composer.append_witness(BlsScalar::from(2u64));
-                let b = composer.append_witness(BlsScalar::from(3u64));
-                composer.append_public(BlsScalar::from(11u64));
-                for _ in 0..4100 {
-                    composer.gate_mul(Constraint::new().mult(1).a(a).b(b));
-                }
-                Ok(())
-            }
-        }
-
-        let mut rng = StdRng::seed_from_u64(0x6161);
-        let pp = PublicParameters::setup(1 << 13, &mut rng).unwrap();
-        let (prover, _) =
-            Compiler::compile::<LargeCircuit>(&pp, b"lin-par").unwrap();
-        let domain = EvaluationDomain::new(prover.size).unwrap();
-        assert!(domain.size() >= 4096);
-
-        let poly_of = |len: usize, off: u64| {
-            Polynomial::from_coefficients_vec(
-                (0..len).map(|i| BlsScalar::from(i as u64 + off)).collect(),
-            )
-        };
-        let z_poly = poly_of(domain.size() + 3, 1);
-        let t_low = poly_of(domain.size() + 1, 2);
-        let t_mid = Polynomial::zero();
-        let t_high = poly_of(17, 4);
-        let t_fourth = poly_of(domain.size() + 5, 5);
-        let evaluations = ProofEvaluations {
-            a_eval: BlsScalar::from(2),
-            b_eval: BlsScalar::from(3),
-            c_eval: BlsScalar::from(5),
-            d_eval: BlsScalar::from(7),
-            a_w_eval: BlsScalar::from(11),
-            b_w_eval: BlsScalar::from(13),
-            d_w_eval: BlsScalar::from(17),
-            q_arith_eval: BlsScalar::from(19),
-            q_c_eval: BlsScalar::from(23),
-            q_l_eval: BlsScalar::from(29),
-            q_r_eval: BlsScalar::from(31),
-            s_sigma_1_eval: BlsScalar::from(37),
-            s_sigma_2_eval: BlsScalar::from(41),
-            s_sigma_3_eval: BlsScalar::from(43),
-            z_eval: BlsScalar::from(47),
-        };
-        let challenges = LinearizationChallenges {
-            alpha: BlsScalar::from(53),
-            beta: BlsScalar::from(59),
-            gamma: BlsScalar::from(61),
-            range_separation: BlsScalar::from(67),
-            logic_separation: BlsScalar::from(71),
-            fixed_base_separation: BlsScalar::from(73),
-            variable_base_separation: BlsScalar::from(79),
-            z: BlsScalar::from(83),
-        };
-        let pub_inputs = [BlsScalar::from(11u64)];
-
-        let baseline = compute(
-            &prover.prover_key,
-            &challenges,
-            &z_poly,
-            &evaluations,
-            &domain,
-            &t_low,
-            &t_mid,
-            &t_high,
-            &t_fourth,
-            &pub_inputs,
-        );
-        assert!(!baseline.is_zero());
-
-        #[cfg(feature = "std")]
-        for threads in [1, 3, 8] {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
-            let actual = pool.install(|| {
-                compute(
-                    &prover.prover_key,
-                    &challenges,
-                    &z_poly,
-                    &evaluations,
-                    &domain,
-                    &t_low,
-                    &t_mid,
-                    &t_high,
-                    &t_fourth,
-                    &pub_inputs,
-                )
-            });
-            assert_eq!(actual, baseline);
-        }
     }
 }

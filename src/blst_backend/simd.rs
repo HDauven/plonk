@@ -21,6 +21,7 @@ use blst::{blst_fp, blst_p1};
 
 use super::fp_vector::{FpVector, Kernel, Words, fp_invert, fp_mul, fp_sqr};
 use super::{FP_ONE_MONT, fp_is_zero};
+use crate::simd::{Avx512Ifma, AvxIfma, Lanes, Task};
 
 /// An `Fp` element per lane, as eight 52-bit limbs.
 type Fe<S> = [<S as Lanes>::V; 8];
@@ -136,87 +137,34 @@ const INVERTED: blst_fp = blst_fp {
     ],
 };
 
-/// Vectors of 64-bit integers with 52-bit multiply-add.
-///
-/// A value of an implementing type proves that the CPU supports it, which is
-/// what makes the methods safe.
-pub(super) trait Lanes: Copy + Send + Sync + 'static {
-    const LANES: usize;
-    type V: Copy;
-
-    /// Compile `kernel` for `f` with this instruction set enabled and run it.
-    fn run<K: Kernel>(f: Simd<Self>, kernel: K) -> K::Out;
-
-    fn splat(self, x: u64) -> Self::V;
-    fn add(self, a: Self::V, b: Self::V) -> Self::V;
-    fn sub(self, a: Self::V, b: Self::V) -> Self::V;
-    fn and(self, a: Self::V, b: Self::V) -> Self::V;
-    fn or(self, a: Self::V, b: Self::V) -> Self::V;
-    fn xor(self, a: Self::V, b: Self::V) -> Self::V;
-    fn shl(self, a: Self::V, bits: i64) -> Self::V;
-    fn shr(self, a: Self::V, bits: i64) -> Self::V;
-    /// All ones in each lane with `a > b`, for values below `2^63`.
-    fn gt(self, a: Self::V, b: Self::V) -> Self::V;
-    /// `a` where `mask` is all ones, `b` where it is zero.
-    fn select(self, mask: Self::V, a: Self::V, b: Self::V) -> Self::V;
-    /// `acc + low 52 bits of a * b`.
-    fn madd_lo(self, acc: Self::V, a: Self::V, b: Self::V) -> Self::V;
-    /// `acc + high 52 bits of a * b`.
-    fn madd_hi(self, acc: Self::V, a: Self::V, b: Self::V) -> Self::V;
-
-    /// Load the first `LANES` values of `src`.
-    fn load(self, src: &[u64; 8]) -> Self::V;
-    /// Load `LANES * 8` values.
-    fn load_fe(self, src: &[u64]) -> Fe<Self>;
-    /// Store `LANES * 8` values.
-    fn store_fe(self, v: &Fe<Self>, dst: &mut [u64]);
-
+/// Transposition of elements in [`Words`].
+pub(super) trait WordLanes: Lanes {
     /// Transpose the first `LANES` elements into one vector per word.
     fn gather(self, src: &[&Words; 8]) -> [Self::V; 6];
-    /// Inverse of [`Lanes::gather`].
+    /// Inverse of [`WordLanes::gather`].
     fn scatter(self, v: &[Self::V; 6], dst: &mut [Words; 8]);
 }
-
-/// AVX2 with VEX-encoded IFMA: Intel Arrow Lake, Lunar Lake and later.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct AvxIfma(());
-
-/// AVX-512 IFMA: Intel Ice Lake and later servers, AMD Zen 4 and later.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Avx512Ifma(());
 
 /// The [`FpVector`] of the vectors of `S`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Simd<S>(S);
 
-impl Simd<AvxIfma> {
+impl<S: Lanes> Simd<S> {
     pub(super) fn detect() -> Option<Self> {
-        (std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("avxifma"))
-        .then_some(Self(AvxIfma(())))
+        S::detect().map(Self)
     }
 }
 
-impl Simd<Avx512Ifma> {
-    pub(super) fn detect() -> Option<Self> {
-        (std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512ifma"))
-        .then_some(Self(Avx512Ifma(())))
-    }
-}
+/// A [`Kernel`] as a [`Task`].
+struct Run<K>(K);
 
-/// Forward each method to intrinsics that the token proves are available.
-macro_rules! intrinsics {
-    ($($(#[$doc:meta])* fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $body:expr;)*) => {
-        $($(#[$doc])*
-        #[inline(always)]
-        fn $name(self, $($arg: $ty),*) -> $ret {
-            // SAFETY: `self` is only constructed after detecting the
-            // instruction set, and none of these touch memory.
-            unsafe { $body }
-        })*
-    };
+impl<S: WordLanes, K: Kernel> Task<S> for Run<K> {
+    type Out = K::Out;
+
+    #[inline(always)]
+    fn run(self, s: S) -> K::Out {
+        self.0.run(Simd(s))
+    }
 }
 
 /// Transpose words `0..4` and `4..6` of four elements.
@@ -296,74 +244,7 @@ unsafe fn scatter4(v: [__m256i; 6], dst: &mut [Words; 4]) {
     }
 }
 
-impl Lanes for AvxIfma {
-    const LANES: usize = 4;
-    type V = __m256i;
-
-    #[inline(always)]
-    fn run<K: Kernel>(f: Simd<Self>, kernel: K) -> K::Out {
-        #[target_feature(enable = "avx2,avxifma")]
-        fn enabled<K: Kernel>(f: Simd<AvxIfma>, kernel: K) -> K::Out {
-            kernel.run(f)
-        }
-        // SAFETY: the token in `f` is only constructed after detecting both
-        // features.
-        unsafe { enabled(f, kernel) }
-    }
-
-    intrinsics! {
-        fn splat(x: u64) -> __m256i = _mm256_set1_epi64x(x as i64);
-        fn add(a: __m256i, b: __m256i) -> __m256i = _mm256_add_epi64(a, b);
-        fn sub(a: __m256i, b: __m256i) -> __m256i = _mm256_sub_epi64(a, b);
-        fn and(a: __m256i, b: __m256i) -> __m256i = _mm256_and_si256(a, b);
-        fn or(a: __m256i, b: __m256i) -> __m256i = _mm256_or_si256(a, b);
-        fn xor(a: __m256i, b: __m256i) -> __m256i = _mm256_xor_si256(a, b);
-        fn shl(a: __m256i, bits: i64) -> __m256i =
-            _mm256_sll_epi64(a, _mm_cvtsi64_si128(bits));
-        fn shr(a: __m256i, bits: i64) -> __m256i =
-            _mm256_srl_epi64(a, _mm_cvtsi64_si128(bits));
-        fn gt(a: __m256i, b: __m256i) -> __m256i = _mm256_cmpgt_epi64(a, b);
-        fn select(mask: __m256i, a: __m256i, b: __m256i) -> __m256i =
-            _mm256_blendv_epi8(b, a, mask);
-        fn madd_lo(acc: __m256i, a: __m256i, b: __m256i) -> __m256i =
-            _mm256_madd52lo_avx_epu64(acc, a, b);
-        fn madd_hi(acc: __m256i, a: __m256i, b: __m256i) -> __m256i =
-            _mm256_madd52hi_avx_epu64(acc, a, b);
-    }
-
-    #[inline(always)]
-    fn load(self, src: &[u64; 8]) -> __m256i {
-        // SAFETY: `src` has at least four values; `self` proves AVX2.
-        unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }
-    }
-
-    #[inline(always)]
-    fn load_fe(self, src: &[u64]) -> Fe<Self> {
-        assert!(src.len() >= 32);
-        let mut out = [self.splat(0); 8];
-        let mut i = 0;
-        while i < 8 {
-            // SAFETY: `4 * i + 4 <= 32 <= src.len()`; `self` proves AVX2.
-            out[i] =
-                unsafe { _mm256_loadu_si256(src.as_ptr().add(4 * i).cast()) };
-            i += 1;
-        }
-        out
-    }
-
-    #[inline(always)]
-    fn store_fe(self, v: &Fe<Self>, dst: &mut [u64]) {
-        assert!(dst.len() >= 32);
-        let mut i = 0;
-        while i < 8 {
-            // SAFETY: `4 * i + 4 <= 32 <= dst.len()`; `self` proves AVX2.
-            unsafe {
-                _mm256_storeu_si256(dst.as_mut_ptr().add(4 * i).cast(), v[i]);
-            }
-            i += 1;
-        }
-    }
-
+impl WordLanes for AvxIfma {
     #[inline(always)]
     fn gather(self, src: &[&Words; 8]) -> [__m256i; 6] {
         // SAFETY: `self` proves AVX2.
@@ -378,75 +259,7 @@ impl Lanes for AvxIfma {
     }
 }
 
-impl Lanes for Avx512Ifma {
-    const LANES: usize = 8;
-    type V = __m512i;
-
-    #[inline(always)]
-    fn run<K: Kernel>(f: Simd<Self>, kernel: K) -> K::Out {
-        #[target_feature(enable = "avx2,avx512f,avx512ifma")]
-        fn enabled<K: Kernel>(f: Simd<Avx512Ifma>, kernel: K) -> K::Out {
-            kernel.run(f)
-        }
-        // SAFETY: the token in `f` is only constructed after detecting the
-        // features.
-        unsafe { enabled(f, kernel) }
-    }
-
-    intrinsics! {
-        fn splat(x: u64) -> __m512i = _mm512_set1_epi64(x as i64);
-        fn add(a: __m512i, b: __m512i) -> __m512i = _mm512_add_epi64(a, b);
-        fn sub(a: __m512i, b: __m512i) -> __m512i = _mm512_sub_epi64(a, b);
-        fn and(a: __m512i, b: __m512i) -> __m512i = _mm512_and_si512(a, b);
-        fn or(a: __m512i, b: __m512i) -> __m512i = _mm512_or_si512(a, b);
-        fn xor(a: __m512i, b: __m512i) -> __m512i = _mm512_xor_si512(a, b);
-        fn shl(a: __m512i, bits: i64) -> __m512i =
-            _mm512_sll_epi64(a, _mm_cvtsi64_si128(bits));
-        fn shr(a: __m512i, bits: i64) -> __m512i =
-            _mm512_srl_epi64(a, _mm_cvtsi64_si128(bits));
-        fn gt(a: __m512i, b: __m512i) -> __m512i =
-            _mm512_maskz_set1_epi64(_mm512_cmpgt_epi64_mask(a, b), -1);
-        fn select(mask: __m512i, a: __m512i, b: __m512i) -> __m512i =
-            _mm512_ternarylogic_epi64::<0xCA>(mask, a, b);
-        fn madd_lo(acc: __m512i, a: __m512i, b: __m512i) -> __m512i =
-            _mm512_madd52lo_epu64(acc, a, b);
-        fn madd_hi(acc: __m512i, a: __m512i, b: __m512i) -> __m512i =
-            _mm512_madd52hi_epu64(acc, a, b);
-    }
-
-    #[inline(always)]
-    fn load(self, src: &[u64; 8]) -> __m512i {
-        // SAFETY: `src` has eight values; `self` proves AVX-512F.
-        unsafe { _mm512_loadu_si512(src.as_ptr().cast()) }
-    }
-
-    #[inline(always)]
-    fn load_fe(self, src: &[u64]) -> Fe<Self> {
-        assert!(src.len() >= 64);
-        let mut out = [self.splat(0); 8];
-        let mut i = 0;
-        while i < 8 {
-            // SAFETY: `8 * i + 8 <= 64 <= src.len()`; `self` proves AVX-512F.
-            out[i] =
-                unsafe { _mm512_loadu_si512(src.as_ptr().add(8 * i).cast()) };
-            i += 1;
-        }
-        out
-    }
-
-    #[inline(always)]
-    fn store_fe(self, v: &Fe<Self>, dst: &mut [u64]) {
-        assert!(dst.len() >= 64);
-        let mut i = 0;
-        while i < 8 {
-            // SAFETY: `8 * i + 8 <= 64 <= dst.len()`; `self` proves AVX-512F.
-            unsafe {
-                _mm512_storeu_si512(dst.as_mut_ptr().add(8 * i).cast(), v[i]);
-            }
-            i += 1;
-        }
-    }
-
+impl WordLanes for Avx512Ifma {
     #[inline(always)]
     fn gather(self, src: &[&Words; 8]) -> [__m512i; 6] {
         // SAFETY: `self` proves AVX2 and AVX-512F.
@@ -737,7 +550,7 @@ fn chord<S: Lanes>(
 
 /// Unpack the first `LANES` elements into clean limbs.
 #[inline(always)]
-fn unpack<S: Lanes>(s: S, src: &[&Words; 8]) -> Fe<S> {
+fn unpack<S: WordLanes>(s: S, src: &[&Words; 8]) -> Fe<S> {
     let w = s.gather(src);
     let mask = s.splat(LIMB_MASK);
     [
@@ -754,7 +567,7 @@ fn unpack<S: Lanes>(s: S, src: &[&Words; 8]) -> Fe<S> {
 
 /// Pack clean limbs of values below `2^384`.
 #[inline(always)]
-fn pack<S: Lanes>(s: S, l: &Fe<S>, dst: &mut [Words; 8]) {
+fn pack<S: WordLanes>(s: S, l: &Fe<S>, dst: &mut [Words; 8]) {
     let w = [
         s.or(l[0], s.shl(l[1], 52)),
         s.or(s.shr(l[1], 12), s.shl(l[2], 40)),
@@ -768,7 +581,11 @@ fn pack<S: Lanes>(s: S, l: &Fe<S>, dst: &mut [Words; 8]) {
 
 /// Unpack `y`, negating the lanes set in `signs` limb-wise.
 #[inline(always)]
-fn unpack_signed<S: Lanes>(s: S, src: &[&Words; 8], signs: &[u64; 8]) -> Fe<S> {
+fn unpack_signed<S: WordLanes>(
+    s: S,
+    src: &[&Words; 8],
+    signs: &[u64; 8],
+) -> Fe<S> {
     apply_sign(s, &unpack(s, src), s.load(signs))
 }
 
@@ -911,14 +728,14 @@ fn double_jacobian<S: Lanes>(s: S, p: &Proj<S>) -> Proj<S> {
 
 /// Store each lane and view it as a `blst` element.
 #[inline(always)]
-fn to_lanes<S: Lanes>(s: S, v: &Fe<S>) -> [blst_fp; 8] {
+fn to_lanes<S: WordLanes>(s: S, v: &Fe<S>) -> [blst_fp; 8] {
     let mut words = [[0u64; 6]; 8];
     pack(s, v, &mut words);
     words.map(|l| blst_fp { l })
 }
 
 #[inline(always)]
-fn from_lanes<S: Lanes>(s: S, v: &[blst_fp; 8]) -> Fe<S> {
+fn from_lanes<S: WordLanes>(s: S, v: &[blst_fp; 8]) -> Fe<S> {
     let refs: [&Words; 8] = [
         &v[0].l, &v[1].l, &v[2].l, &v[3].l, &v[4].l, &v[5].l, &v[6].l, &v[7].l,
     ];
@@ -951,7 +768,7 @@ fn invert_lanes(v: &mut [[blst_fp; 8]; 2], lanes: usize) -> bool {
     true
 }
 
-impl<S: Lanes> FpVector for Simd<S> {
+impl<S: WordLanes> FpVector for Simd<S> {
     const LANES: usize = S::LANES;
     const SAVED: usize = 8 * S::LANES;
     type El = Fe<S>;
@@ -959,7 +776,7 @@ impl<S: Lanes> FpVector for Simd<S> {
 
     #[inline(always)]
     fn run<K: Kernel>(self, kernel: K) -> K::Out {
-        S::run(self, kernel)
+        self.0.run(Run(kernel))
     }
 
     #[inline(always)]
@@ -1059,12 +876,23 @@ impl<S: Lanes> FpVector for Simd<S> {
 
     #[inline(always)]
     fn save(self, v: &Fe<S>, dst: &mut [u64]) {
-        self.0.store_fe(v, dst);
+        let (limbs, _) = dst.split_at_mut(Self::SAVED);
+        let mut i = 0;
+        while i < 8 {
+            self.0.store(v[i], &mut limbs[i * S::LANES..]);
+            i += 1;
+        }
     }
 
     #[inline(always)]
     fn restore(self, src: &[u64]) -> Fe<S> {
-        self.0.load_fe(src)
+        let mut out = [self.0.splat(0); 8];
+        let mut i = 0;
+        while i < 8 {
+            out[i] = self.0.load(&src[i * S::LANES..]);
+            i += 1;
+        }
+        out
     }
 
     #[inline(always)]

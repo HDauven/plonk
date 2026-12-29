@@ -4,9 +4,8 @@
 //
 // Copyright (c) DUSK NETWORK. All rights reserved.
 
-//! Fast BLS12-381 scalar field (`Fr`) arithmetic and radix-4 FFT kernels using
-//! inline `x86_64` ADX/BMI2 (`mulx`/`adcx`/`adox`) CIOS Montgomery
-//! multiplication.
+//! Fast BLS12-381 scalar field (`Fr`) arithmetic using inline `x86_64`
+//! ADX/BMI2 (`mulx`/`adcx`/`adox`) CIOS Montgomery multiplication.
 //!
 //! Representation matches `dusk_bls12_381::BlsScalar` bit-for-bit: four
 //! little-endian `u64` limbs in Montgomery form (`a * 2^256 mod r`), canonical
@@ -40,7 +39,7 @@ pub(crate) const ONE_MONT: [u64; 4] = [
 ];
 
 /// `2^512 mod r`, which converts to Montgomery form.
-const R2: FastFr = FastFr([
+pub(crate) const R2: FastFr = FastFr([
     0xc999_e990_f3f2_9c6d,
     0x2b6c_edcb_8792_5c23,
     0x05d3_1496_7254_398f,
@@ -81,6 +80,51 @@ impl FastFr {
         // SAFETY: the assertion above this type checks that both types consist
         // of the same four limbs, and every value of them is initialized.
         unsafe { core::mem::transmute::<Self, BlsScalar>(self) }
+    }
+
+    /// Borrows `BlsScalar`s in place.
+    pub(crate) fn slice_from_bls(x: &[BlsScalar]) -> &[Self] {
+        // SAFETY: the assertion above this type checks that both types consist
+        // of the same four limbs.
+        unsafe { core::slice::from_raw_parts(x.as_ptr().cast(), x.len()) }
+    }
+
+    /// Returns the same reduced elements as `BlsScalar`s.
+    pub(crate) fn vec_to_bls(x: Vec<Self>) -> Vec<BlsScalar> {
+        debug_assert!(x.iter().all(Self::is_reduced));
+        let mut x = core::mem::ManuallyDrop::new(x);
+        // SAFETY: the assertion above this type checks that both types have
+        // the same layout, so the allocation fits the new element type.
+        unsafe {
+            Vec::from_raw_parts(x.as_mut_ptr().cast(), x.len(), x.capacity())
+        }
+    }
+
+    /// Returns `len` zeros in memory that is still untouched if it is new.
+    pub(crate) fn zeros(len: usize) -> Vec<Self> {
+        let mut x = core::mem::ManuallyDrop::new(vec![[0u64; 4]; len]);
+        // SAFETY: `Self` is a transparent wrapper of the element type.
+        unsafe {
+            Vec::from_raw_parts(x.as_mut_ptr().cast(), x.len(), x.capacity())
+        }
+    }
+
+    /// Borrows the limbs of all elements.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn as_limbs(x: &[Self]) -> &[[u64; 4]] {
+        // SAFETY: `Self` is a transparent wrapper of the limbs.
+        unsafe { core::slice::from_raw_parts(x.as_ptr().cast(), x.len()) }
+    }
+
+    /// Mutably borrows the limbs of all elements.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn as_limbs_mut(x: &mut [Self]) -> &mut [[u64; 4]] {
+        // SAFETY: `Self` is a transparent wrapper of the limbs.
+        unsafe {
+            core::slice::from_raw_parts_mut(x.as_mut_ptr().cast(), x.len())
+        }
     }
 
     fn is_reduced(&self) -> bool {
@@ -126,19 +170,6 @@ impl FastFr {
             let (d3, _) = adc(d3, MODULUS[3], c);
             Self([d0, d1, d2, d3])
         } else {
-            Self([d0, d1, d2, d3])
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn neg_portable(self) -> Self {
-        if self.is_zero() {
-            Self::ZERO
-        } else {
-            let (d0, b) = sbb(MODULUS[0], self.0[0], 0);
-            let (d1, b) = sbb(MODULUS[1], self.0[1], b);
-            let (d2, b) = sbb(MODULUS[2], self.0[2], b);
-            let (d3, _) = sbb(MODULUS[3], self.0[3], b);
             Self([d0, d1, d2, d3])
         }
     }
@@ -502,13 +533,6 @@ pub(crate) unsafe fn add_adx_ref(a: FastFr, b: &FastFr) -> FastFr {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "adx,bmi2")]
 #[inline]
-pub(crate) unsafe fn add_adx_inner(a: FastFr, b: FastFr) -> FastFr {
-    unsafe { add_adx_ref(a, &b) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "adx,bmi2")]
-#[inline]
 pub(crate) unsafe fn sub_adx_ref(a: FastFr, b: &FastFr) -> FastFr {
     let mut r0 = a.0[0];
     let mut r1 = a.0[1];
@@ -549,524 +573,6 @@ pub(crate) unsafe fn sub_adx_ref(a: FastFr, b: &FastFr) -> FastFr {
     FastFr([r0, r1, r2, r3])
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "adx,bmi2")]
-#[inline]
-pub(crate) unsafe fn sub_adx_inner(a: FastFr, b: FastFr) -> FastFr {
-    unsafe { sub_adx_ref(a, &b) }
-}
-
-/// Bit-reverse `n` within `log_n` bits.
-#[inline(always)]
-pub(crate) fn bitrev(n: u32, log_n: u32) -> usize {
-    if log_n == 0 {
-        0
-    } else {
-        (n.reverse_bits() >> (32 - log_n)) as usize
-    }
-}
-
-/// Convert a slice of `BlsScalar`s into `Vec<FastFr>` (zero-cost limb copy).
-pub(crate) fn bls_slice_to_fast(slice: &[BlsScalar]) -> Vec<FastFr> {
-    slice.iter().map(FastFr::from_bls).collect()
-}
-
-/// Serial in-place radix-4 DIT FFT over a bit-reversed `FastFr` slice using
-/// precomputed `n/2` forward or inverse roots of unity (`roots[k] = omega^k`).
-///
-/// Under `x86_64` with ADX+BMI2, runs the entire FFT inside a single
-/// `#[target_feature(enable = "adx,bmi2")]` kernel so every Montgomery
-/// multiply and butterfly inlines with zero call overhead.
-pub(crate) fn serial_fft_bitreversed_fast(
-    a: &mut [FastFr],
-    roots: &[FastFr],
-    log_n: u32,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if has_adx_bmi2() {
-        // SAFETY: runtime checked ADX + BMI2.
-        unsafe { serial_fft_bitreversed_adx(a, roots, log_n) };
-        return;
-    }
-    serial_fft_bitreversed_portable(a, roots, log_n);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "adx,bmi2")]
-unsafe fn serial_fft_bitreversed_adx(
-    a: &mut [FastFr],
-    roots: &[FastFr],
-    log_n: u32,
-) {
-    let n = a.len();
-    debug_assert_eq!(n, 1usize << log_n);
-    if log_n == 0 {
-        return;
-    }
-
-    let mut stage = 0u32;
-    let mut m = 1usize;
-
-    // Opening radix-2 pass when `log_n` is odd so remaining stages are radix-4.
-    if (log_n & 1) == 1 {
-        let mut i = 0;
-        while i < n {
-            let u = a[i];
-            let v = a[i + 1];
-            a[i] = unsafe { add_adx_inner(u, v) };
-            a[i + 1] = unsafe { sub_adx_inner(u, v) };
-            i += 2;
-        }
-        stage = 1;
-        m = 2;
-    }
-
-    // Quarter-turn root `omega^(n/4)`.
-    let quarter = if n >= 4 { roots[n / 4] } else { FastFr::ONE };
-
-    // Radix-4 DIT stages.
-    while stage < log_n {
-        let step = m << 2;
-        let stride = n / step;
-
-        if m == 1 {
-            let mut i = 0;
-            while i < n {
-                let x0 = a[i];
-                let x1 = a[i + 1];
-                let x2 = a[i + 2];
-                let x3 = a[i + 3];
-
-                let t0 = unsafe { add_adx_inner(x0, x1) };
-                let t1 = unsafe { sub_adx_inner(x0, x1) };
-                let t2 = unsafe { add_adx_inner(x2, x3) };
-                let t3 =
-                    unsafe { mul_adx_inner(sub_adx_inner(x2, x3), quarter) };
-
-                a[i] = unsafe { add_adx_inner(t0, t2) };
-                a[i + 2] = unsafe { sub_adx_inner(t0, t2) };
-                a[i + 1] = unsafe { add_adx_inner(t1, t3) };
-                a[i + 3] = unsafe { sub_adx_inner(t1, t3) };
-                i += 4;
-            }
-        } else if m == 2 {
-            let w1 = roots[stride];
-            let w2 = roots[2 * stride];
-            let w3 = roots[3 * stride];
-            let mut i = 0;
-            while i < n {
-                // j = 0: twiddles are (1, 1, 1)
-                let x0 = a[i];
-                let x1 = a[i + 2];
-                let x2 = a[i + 4];
-                let x3 = a[i + 6];
-                let t0 = unsafe { add_adx_inner(x0, x1) };
-                let t1 = unsafe { sub_adx_inner(x0, x1) };
-                let t2 = unsafe { add_adx_inner(x2, x3) };
-                let t3 =
-                    unsafe { mul_adx_inner(sub_adx_inner(x2, x3), quarter) };
-                a[i] = unsafe { add_adx_inner(t0, t2) };
-                a[i + 4] = unsafe { sub_adx_inner(t0, t2) };
-                a[i + 2] = unsafe { add_adx_inner(t1, t3) };
-                a[i + 6] = unsafe { sub_adx_inner(t1, t3) };
-
-                // j = 1: twiddles are (w2, w1, w3)
-                let x0 = a[i + 1];
-                let x1 = unsafe { mul_adx_inner(a[i + 3], w2) };
-                let x2 = unsafe { mul_adx_inner(a[i + 5], w1) };
-                let x3 = unsafe { mul_adx_inner(a[i + 7], w3) };
-                let t0 = unsafe { add_adx_inner(x0, x1) };
-                let t1 = unsafe { sub_adx_inner(x0, x1) };
-                let t2 = unsafe { add_adx_inner(x2, x3) };
-                let t3 =
-                    unsafe { mul_adx_inner(sub_adx_inner(x2, x3), quarter) };
-                a[i + 1] = unsafe { add_adx_inner(t0, t2) };
-                a[i + 5] = unsafe { sub_adx_inner(t0, t2) };
-                a[i + 3] = unsafe { add_adx_inner(t1, t3) };
-                a[i + 7] = unsafe { sub_adx_inner(t1, t3) };
-                i += 8;
-            }
-        } else {
-            let mut k = 0;
-            while k < n {
-                // j = 0: twiddles are (1, 1, 1)
-                let x0 = a[k];
-                let x1 = a[k + m];
-                let x2 = a[k + 2 * m];
-                let x3 = a[k + 3 * m];
-                let t0 = unsafe { add_adx_inner(x0, x1) };
-                let t1 = unsafe { sub_adx_inner(x0, x1) };
-                let t2 = unsafe { add_adx_inner(x2, x3) };
-                let t3 =
-                    unsafe { mul_adx_inner(sub_adx_inner(x2, x3), quarter) };
-                a[k] = unsafe { add_adx_inner(t0, t2) };
-                a[k + 2 * m] = unsafe { sub_adx_inner(t0, t2) };
-                a[k + m] = unsafe { add_adx_inner(t1, t3) };
-                a[k + 3 * m] = unsafe { sub_adx_inner(t1, t3) };
-
-                let mut j = 1;
-                while j < m {
-                    let idx1 = j * stride;
-                    let idx2 = idx1 << 1;
-                    let idx3 = idx2 + idx1;
-                    let w1 = &roots[idx1];
-                    let w2 = &roots[idx2];
-                    let w3_neg;
-                    let w3 = if idx3 < (n >> 1) {
-                        &roots[idx3]
-                    } else {
-                        // omega^(n/2 + r) = -omega^r
-                        w3_neg = unsafe {
-                            sub_adx_ref(FastFr::ZERO, &roots[idx3 - (n >> 1)])
-                        };
-                        &w3_neg
-                    };
-
-                    let x0 = a[k + j];
-                    let x1 = unsafe { mul_adx_ref(&a[k + j + m], w2) };
-                    let x2 = unsafe { mul_adx_ref(&a[k + j + 2 * m], w1) };
-                    let x3 = unsafe { mul_adx_ref(&a[k + j + 3 * m], w3) };
-
-                    let t0 = unsafe { add_adx_ref(x0, &x1) };
-                    let t1 = unsafe { sub_adx_ref(x0, &x1) };
-                    let t2 = unsafe { add_adx_ref(x2, &x3) };
-                    let t3 = unsafe {
-                        let d = sub_adx_ref(x2, &x3);
-                        mul_adx_ref(&d, &quarter)
-                    };
-
-                    a[k + j] = unsafe { add_adx_ref(t0, &t2) };
-                    a[k + j + 2 * m] = unsafe { sub_adx_ref(t0, &t2) };
-                    a[k + j + m] = unsafe { add_adx_ref(t1, &t3) };
-                    a[k + j + 3 * m] = unsafe { sub_adx_ref(t1, &t3) };
-                    j += 1;
-                }
-                k += step;
-            }
-        }
-
-        stage += 2;
-        m <<= 2;
-    }
-}
-
-fn serial_fft_bitreversed_portable(
-    a: &mut [FastFr],
-    roots: &[FastFr],
-    log_n: u32,
-) {
-    let n = a.len();
-    if log_n == 0 {
-        return;
-    }
-    let mut stage = 0u32;
-    let mut m = 1usize;
-    if (log_n & 1) == 1 {
-        for i in (0..n).step_by(2) {
-            let u = a[i];
-            let v = a[i + 1];
-            a[i] = u.add_portable(v);
-            a[i + 1] = u.sub_portable(v);
-        }
-        stage = 1;
-        m = 2;
-    }
-    let quarter = if n >= 4 { roots[n / 4] } else { FastFr::ONE };
-    while stage < log_n {
-        let step = m << 2;
-        let stride = n / step;
-        for k in (0..n).step_by(step) {
-            for j in 0..m {
-                let idx1 = j * stride;
-                let idx2 = idx1 << 1;
-                let idx3 = idx2 + idx1;
-                let w1 = roots[idx1];
-                let w2 = roots[idx2];
-                let w3 = if idx3 < (n >> 1) {
-                    roots[idx3]
-                } else {
-                    roots[idx3 - (n >> 1)].neg_portable()
-                };
-                let x0 = a[k + j];
-                let x1 = mul_portable(a[k + j + m], w2);
-                let x2 = mul_portable(a[k + j + 2 * m], w1);
-                let x3 = mul_portable(a[k + j + 3 * m], w3);
-                let t0 = x0.add_portable(x1);
-                let t1 = x0.sub_portable(x1);
-                let t2 = x2.add_portable(x3);
-                let t3 = mul_portable(x2.sub_portable(x3), quarter);
-                a[k + j] = t0.add_portable(t2);
-                a[k + j + 2 * m] = t0.sub_portable(t2);
-                a[k + j + m] = t1.add_portable(t3);
-                a[k + j + 3 * m] = t1.sub_portable(t3);
-            }
-        }
-        stage += 2;
-        m <<= 2;
-    }
-}
-
-/// Scale a `FastFr` slice in place by `factor`.
-pub(crate) fn scale_fast_in_place(a: &mut [FastFr], factor: FastFr) {
-    #[cfg(target_arch = "x86_64")]
-    if has_adx_bmi2() {
-        // SAFETY: runtime checked ADX + BMI2.
-        unsafe { scale_fast_adx(a, factor) };
-        return;
-    }
-    for x in a.iter_mut() {
-        *x = mul_portable(*x, factor);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "adx,bmi2")]
-unsafe fn scale_fast_adx(a: &mut [FastFr], factor: FastFr) {
-    for x in a.iter_mut() {
-        *x = unsafe { mul_adx_inner(*x, factor) };
-    }
-}
-
-/// Fold a polynomial `poly` (degree `< 2n`) onto coset `k` with shift powers
-/// `coset_powers[j] = c_k^j` and `c_k_pow_n = c_k^n`, scatter bit-reversed
-/// into an `n`-element buffer, and run the `n`-point `FastFr` FFT.
-pub(crate) fn coset_n_fft_fast(
-    poly: &[BlsScalar],
-    n: usize,
-    log_n: u32,
-    c_k_pow_n: FastFr,
-    coset_powers: &[FastFr],
-    fft_roots: &[FastFr],
-) -> Vec<FastFr> {
-    let mut evals = vec![FastFr::ZERO; n];
-    #[cfg(target_arch = "x86_64")]
-    if has_adx_bmi2() {
-        // SAFETY: runtime checked ADX + BMI2.
-        unsafe {
-            coset_fold_bitrev_adx(
-                poly,
-                &mut evals,
-                n,
-                log_n,
-                c_k_pow_n,
-                coset_powers,
-            );
-            serial_fft_bitreversed_adx(&mut evals, fft_roots, log_n);
-        }
-        return evals;
-    }
-    coset_fold_bitrev_portable(
-        poly,
-        &mut evals,
-        n,
-        log_n,
-        c_k_pow_n,
-        coset_powers,
-    );
-    serial_fft_bitreversed_portable(&mut evals, fft_roots, log_n);
-    evals
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "adx,bmi2")]
-unsafe fn coset_fold_bitrev_adx(
-    poly: &[BlsScalar],
-    out: &mut [FastFr],
-    n: usize,
-    log_n: u32,
-    c_k_pow_n: FastFr,
-    coset_powers: &[FastFr],
-) {
-    let len = poly.len();
-    debug_assert!(
-        len <= 2 * n,
-        "coset_fold_bitrev_adx requires poly.len() <= 2 * n"
-    );
-    let low_len = len.min(n);
-    let extra = len.saturating_sub(n);
-
-    // Fold coefficients at indices `n..len` onto `0..extra`:
-    // `f[j] = poly[j] + c_k^n * poly[n + j]`.
-    for j in 0..extra.min(n) {
-        let lo = FastFr::from_bls(&poly[j]);
-        let hi = FastFr::from_bls(&poly[n + j]);
-        let folded = unsafe { add_adx_inner(lo, mul_adx_inner(hi, c_k_pow_n)) };
-        out[bitrev(j as u32, log_n)] =
-            unsafe { mul_adx_inner(folded, coset_powers[j]) };
-    }
-    for j in extra.min(n)..low_len {
-        let v = FastFr::from_bls(&poly[j]);
-        out[bitrev(j as u32, log_n)] =
-            unsafe { mul_adx_inner(v, coset_powers[j]) };
-    }
-}
-
-fn coset_fold_bitrev_portable(
-    poly: &[BlsScalar],
-    out: &mut [FastFr],
-    n: usize,
-    log_n: u32,
-    c_k_pow_n: FastFr,
-    coset_powers: &[FastFr],
-) {
-    let len = poly.len();
-    debug_assert!(
-        len <= 2 * n,
-        "coset_fold_bitrev_adx requires poly.len() <= 2 * n"
-    );
-    let low_len = len.min(n);
-    let extra = len.saturating_sub(n);
-    for j in 0..extra.min(n) {
-        let lo = FastFr::from_bls(&poly[j]);
-        let hi = FastFr::from_bls(&poly[n + j]);
-        let folded = lo.add_portable(mul_portable(hi, c_k_pow_n));
-        out[bitrev(j as u32, log_n)] = mul_portable(folded, coset_powers[j]);
-    }
-    for j in extra.min(n)..low_len {
-        let v = FastFr::from_bls(&poly[j]);
-        out[bitrev(j as u32, log_n)] = mul_portable(v, coset_powers[j]);
-    }
-}
-
-/// Serial `n`-point IFFT over `FastFr` (bit-reverse copy + radix-4 FFT with
-/// inverse roots + scale by `size_inv`).
-pub(crate) fn serial_ifft_fast(
-    evals: &[FastFr],
-    ifft_roots: &[FastFr],
-    size_inv: FastFr,
-    log_n: u32,
-) -> Vec<FastFr> {
-    let n = 1usize << log_n;
-    let mut coeffs = vec![FastFr::ZERO; n];
-    for (k, &v) in evals.iter().enumerate() {
-        coeffs[bitrev(k as u32, log_n)] = v;
-    }
-    serial_fft_bitreversed_fast(&mut coeffs, ifft_roots, log_n);
-    scale_fast_in_place(&mut coeffs, size_inv);
-    coeffs
-}
-
-/// Serial `n`-point IFFT from `&[BlsScalar]` directly to `Vec<BlsScalar>`
-/// using the ADX/BMI2 `FastFr` kernel.
-pub(crate) fn serial_ifft_bls_fast(
-    evals: &[BlsScalar],
-    ifft_roots: &[FastFr],
-    size_inv: FastFr,
-    log_n: u32,
-) -> Vec<BlsScalar> {
-    let n = 1usize << log_n;
-    let mut coeffs = vec![FastFr::ZERO; n];
-    for (k, v) in evals.iter().take(n).enumerate() {
-        coeffs[bitrev(k as u32, log_n)] = FastFr::from_bls(v);
-    }
-    serial_fft_bitreversed_fast(&mut coeffs, ifft_roots, log_n);
-    scale_fast_in_place(&mut coeffs, size_inv);
-    coeffs.into_iter().map(FastFr::to_bls).collect()
-}
-
-/// Fast polynomial evaluation `sum_i coeffs[i] * point^i` using 4-way
-/// instruction-level-parallel Horner in ADX/BMI2 `FastFr`.
-pub(crate) fn poly_evaluate_fast(
-    coeffs: &[BlsScalar],
-    point: &BlsScalar,
-) -> BlsScalar {
-    if coeffs.is_empty() {
-        return BlsScalar::zero();
-    }
-    #[cfg(target_arch = "x86_64")]
-    if has_adx_bmi2() {
-        // SAFETY: runtime checked ADX + BMI2.
-        return unsafe { poly_evaluate_adx(coeffs, point) };
-    }
-    let mut result = BlsScalar::zero();
-    for coeff in coeffs.iter().rev() {
-        result *= point;
-        result += coeff;
-    }
-    result
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "adx,bmi2")]
-unsafe fn poly_evaluate_adx(
-    coeffs: &[BlsScalar],
-    point: &BlsScalar,
-) -> BlsScalar {
-    let x = FastFr::from_bls(point);
-    let len = coeffs.len();
-    if len < 8 {
-        let mut acc = FastFr::ZERO;
-        for c in coeffs.iter().rev() {
-            let fc = FastFr::from_bls(c);
-            acc = unsafe { add_adx_ref(mul_adx_ref(&acc, &x), &fc) };
-        }
-        return acc.to_bls();
-    }
-
-    let x2 = unsafe { mul_adx_ref(&x, &x) };
-    let x3 = unsafe { mul_adx_ref(&x2, &x) };
-    let x4 = unsafe { mul_adx_ref(&x2, &x2) };
-
-    let mut a0 = FastFr::ZERO;
-    let mut a1 = FastFr::ZERO;
-    let mut a2 = FastFr::ZERO;
-    let mut a3 = FastFr::ZERO;
-
-    let top = len & !3;
-    for idx in (top..len).rev() {
-        let fc = FastFr::from_bls(&coeffs[idx]);
-        match idx & 3 {
-            0 => a0 = fc,
-            1 => a1 = fc,
-            2 => a2 = fc,
-            _ => a3 = fc,
-        }
-    }
-    let mut k = top;
-    while k >= 4 {
-        k -= 4;
-        let c0 = FastFr::from_bls(&coeffs[k]);
-        let c1 = FastFr::from_bls(&coeffs[k + 1]);
-        let c2 = FastFr::from_bls(&coeffs[k + 2]);
-        let c3 = FastFr::from_bls(&coeffs[k + 3]);
-        a0 = unsafe { add_adx_ref(mul_adx_ref(&a0, &x4), &c0) };
-        a1 = unsafe { add_adx_ref(mul_adx_ref(&a1, &x4), &c1) };
-        a2 = unsafe { add_adx_ref(mul_adx_ref(&a2, &x4), &c2) };
-        a3 = unsafe { add_adx_ref(mul_adx_ref(&a3, &x4), &c3) };
-    }
-
-    let t1 = unsafe { mul_adx_ref(&a1, &x) };
-    let t2 = unsafe { mul_adx_ref(&a2, &x2) };
-    let t3 = unsafe { mul_adx_ref(&a3, &x3) };
-    let sum =
-        unsafe { add_adx_ref(add_adx_ref(a0, &t1), &add_adx_ref(t2, &t3)) };
-    sum.to_bls()
-}
-
-/// Fast Ruffini synthetic division of `coeffs` by `(X - z)` using ADX/BMI2.
-pub(crate) fn poly_ruffini_fast(
-    coeffs: &[BlsScalar],
-    z: &BlsScalar,
-) -> Vec<BlsScalar> {
-    let quotient_len = coeffs.len().saturating_sub(1);
-    if quotient_len == 0 {
-        return Vec::new();
-    }
-    #[cfg(target_arch = "x86_64")]
-    if has_adx_bmi2() {
-        // SAFETY: runtime checked ADX + BMI2.
-        return unsafe { poly_ruffini_adx(coeffs, z) };
-    }
-    let mut quotient = vec![BlsScalar::zero(); quotient_len];
-    let mut value = coeffs[quotient_len];
-    quotient[quotient_len - 1] = value;
-    for i in (0..quotient_len - 1).rev() {
-        value = coeffs[i + 1] + *z * value;
-        quotient[i] = value;
-    }
-    quotient
-}
-
 #[inline]
 pub(crate) fn mul_fast(a: FastFr, b: FastFr) -> FastFr {
     #[cfg(target_arch = "x86_64")]
@@ -1095,77 +601,6 @@ pub(crate) fn invert_fast_fr_nonzero(v: FastFr) -> FastFr {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "adx,bmi2")]
-unsafe fn poly_ruffini_adx(
-    coeffs: &[BlsScalar],
-    z: &BlsScalar,
-) -> Vec<BlsScalar> {
-    let quotient_len = coeffs.len().saturating_sub(1);
-    let mut quotient = vec![BlsScalar::zero(); quotient_len];
-    let fz = FastFr::from_bls(z);
-    let mut value = FastFr::from_bls(&coeffs[quotient_len]);
-    quotient[quotient_len - 1] = coeffs[quotient_len];
-    for i in (0..quotient_len - 1).rev() {
-        let c = FastFr::from_bls(&coeffs[i + 1]);
-        value = unsafe { add_adx_ref(mul_adx_ref(&value, &fz), &c) };
-        quotient[i] = value.to_bls();
-    }
-    quotient
-}
-
-/// Accumulate `out_chunk[j] = sum_k scalar_k * poly_k[start + j]` using
-/// ADX/BMI2.
-pub(crate) fn poly_lincomb_chunk_fast(
-    terms: &[(BlsScalar, &[BlsScalar])],
-    start: usize,
-    out_chunk: &mut [BlsScalar],
-) {
-    #[cfg(target_arch = "x86_64")]
-    if has_adx_bmi2() {
-        // SAFETY: runtime checked ADX + BMI2.
-        unsafe { poly_lincomb_chunk_adx(terms, start, out_chunk) };
-        return;
-    }
-    for (scalar, poly) in terms {
-        if *scalar == BlsScalar::zero() || start >= poly.len() {
-            continue;
-        }
-        let end = (start + out_chunk.len()).min(poly.len());
-        for (dst, src) in
-            out_chunk[..end - start].iter_mut().zip(&poly[start..end])
-        {
-            *dst += *src * scalar;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "adx,bmi2")]
-unsafe fn poly_lincomb_chunk_adx(
-    terms: &[(BlsScalar, &[BlsScalar])],
-    start: usize,
-    out_chunk: &mut [BlsScalar],
-) {
-    let len = out_chunk.len();
-    let mut acc: Vec<FastFr> = out_chunk.iter().map(FastFr::from_bls).collect();
-    for (scalar, poly) in terms {
-        let fs = FastFr::from_bls(scalar);
-        if fs.is_zero() || start >= poly.len() {
-            continue;
-        }
-        let end = (start + len).min(poly.len());
-        for (dst, src) in acc[..end - start].iter_mut().zip(&poly[start..end]) {
-            let fsrc = FastFr::from_bls(src);
-            let prod = unsafe { mul_adx_ref(&fsrc, &fs) };
-            *dst = unsafe { add_adx_ref(*dst, &prod) };
-        }
-    }
-    for (dst, val) in out_chunk.iter_mut().zip(acc) {
-        *dst = val.to_bls();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use ff::Field;
@@ -1173,7 +608,6 @@ mod tests {
     use rand::rngs::StdRng;
 
     use super::*;
-    use crate::fft::EvaluationDomain;
 
     #[test]
     fn fast_fr_arithmetic_matches_bls_scalar() {
@@ -1207,99 +641,11 @@ mod tests {
                 if has_adx_bmi2() {
                     unsafe {
                         assert_eq!(mul_adx_inner(fa, fb).to_bls(), a * b);
-                        assert_eq!(add_adx_inner(fa, fb).to_bls(), a + b);
-                        assert_eq!(sub_adx_inner(fa, fb).to_bls(), a - b);
+                        assert_eq!(add_adx_ref(fa, &fb).to_bls(), a + b);
+                        assert_eq!(sub_adx_ref(fa, &fb).to_bls(), a - b);
                     }
                 }
             }
         }
-    }
-
-    #[test]
-    fn fast_fr_fft_and_ifft_match_domain() {
-        let mut rng = StdRng::seed_from_u64(0xdead_1234);
-        for log_n in 0u32..=12 {
-            let n = 1usize << log_n;
-            let domain = EvaluationDomain::new(n).unwrap();
-            let input: Vec<BlsScalar> =
-                (0..n).map(|_| BlsScalar::random(&mut rng)).collect();
-            let expected_fft = domain.fft(&input);
-            let expected_ifft = domain.ifft(&input);
-
-            let fft_roots = bls_slice_to_fast(&domain.precompute_fft_roots());
-            let ifft_roots = bls_slice_to_fast(&domain.precompute_ifft_roots());
-
-            let mut buf = vec![FastFr::ZERO; n];
-            for (k, v) in input.iter().enumerate() {
-                buf[bitrev(k as u32, log_n)] = FastFr::from_bls(v);
-            }
-            serial_fft_bitreversed_fast(&mut buf, &fft_roots, log_n);
-            let got_fft: Vec<BlsScalar> =
-                buf.into_iter().map(FastFr::to_bls).collect();
-            assert_eq!(got_fft, expected_fft, "fft mismatch log_n={log_n}");
-
-            let got_ifft = serial_ifft_bls_fast(
-                &input,
-                &ifft_roots,
-                FastFr::from_bls(&domain.size_inv),
-                log_n,
-            );
-            assert_eq!(got_ifft, expected_ifft, "ifft mismatch log_n={log_n}");
-        }
-    }
-
-    #[test]
-    fn fast_fr_poly_eval_ruffini_lincomb_match_reference() {
-        let mut rng = StdRng::seed_from_u64(0x5150_9001);
-        for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 13, 64, 131] {
-            let coeffs: Vec<BlsScalar> =
-                (0..len).map(|_| BlsScalar::random(&mut rng)).collect();
-            let z = BlsScalar::random(&mut rng);
-
-            let mut expected_eval = BlsScalar::zero();
-            for c in coeffs.iter().rev() {
-                expected_eval *= z;
-                expected_eval += c;
-            }
-            assert_eq!(
-                poly_evaluate_fast(&coeffs, &z),
-                expected_eval,
-                "len={len}"
-            );
-
-            let got_ruf = poly_ruffini_fast(&coeffs, &z);
-            let mut expected_ruf = Vec::with_capacity(len.saturating_sub(1));
-            if len > 1 {
-                let mut val = coeffs[len - 1];
-                expected_ruf.push(val);
-                for c in coeffs[1..len - 1].iter().rev() {
-                    val = *c + z * val;
-                    expected_ruf.push(val);
-                }
-                expected_ruf.reverse();
-            }
-            assert_eq!(got_ruf, expected_ruf, "ruffini len={len}");
-        }
-
-        let p0: Vec<BlsScalar> =
-            (0..97).map(|_| BlsScalar::random(&mut rng)).collect();
-        let p1: Vec<BlsScalar> =
-            (0..53).map(|_| BlsScalar::random(&mut rng)).collect();
-        let s0 = BlsScalar::random(&mut rng);
-        let s1 = BlsScalar::random(&mut rng);
-        let mut got = vec![BlsScalar::zero(); 97];
-        poly_lincomb_chunk_fast(
-            &[(s0, &p0), (BlsScalar::zero(), &p0), (s1, &p1)],
-            0,
-            &mut got,
-        );
-        let mut expected = vec![BlsScalar::zero(); 97];
-        for i in 0..97 {
-            expected[i] += p0[i] * s0;
-            if i < p1.len() {
-                expected[i] += p1[i] * s1;
-            }
-        }
-        assert_eq!(got, expected);
     }
 }

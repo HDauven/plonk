@@ -205,33 +205,6 @@ pub(crate) mod alloc {
             coeffs
         }
 
-        /// Compute a single-threaded IFFT using precomputed inverse-domain
-        /// roots of unity. Used when outer callers already run multiple IFFTs
-        /// in parallel and nested Rayon barriers would add overhead.
-        pub(crate) fn serial_ifft_with_roots(
-            &self,
-            evals: &[BlsScalar],
-            roots: &[BlsScalar],
-        ) -> Vec<BlsScalar> {
-            let n = self.size();
-            let log_n = self.log_size_of_group;
-            let len = evals.len().min(n);
-            let mut coeffs = vec![BlsScalar::zero(); n];
-            for (k, &val) in evals[..len].iter().enumerate() {
-                coeffs[bitreverse(k as u32, log_n) as usize] = val;
-            }
-            serial_fft_bitreversed(
-                &mut coeffs,
-                self.group_gen_inv,
-                log_n,
-                Some(roots),
-            );
-            for val in &mut coeffs {
-                *val *= &self.size_inv;
-            }
-            coeffs
-        }
-
         /// Compute an IFFT, modifying the vector in place.
         #[inline]
         pub(crate) fn ifft_in_place(&self, evals: &mut Vec<BlsScalar>) {
@@ -1372,11 +1345,6 @@ mod tests {
                 domain.ifft_with_roots(&actual, &inv_roots),
                 input,
                 "ifft_with_roots roundtrip failed for 2^{log_n}"
-            );
-            assert_eq!(
-                domain.serial_ifft_with_roots(&actual, &inv_roots),
-                input,
-                "serial_ifft_with_roots roundtrip failed for 2^{log_n}"
             );
 
             let coset = domain.coset_fft(&input);

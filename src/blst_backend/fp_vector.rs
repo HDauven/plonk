@@ -13,11 +13,13 @@ use blst::{
 };
 
 #[cfg(target_arch = "x86_64")]
-use super::simd::{Avx512Ifma, AvxIfma, Simd};
+use super::simd::Simd;
 use super::{
     FP_ONE_MONT, blst_p1_affine, fp_is_zero, fp_neg, p1_add, p1_add_affine,
     p1_double,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::simd::{Avx512Ifma, AvxIfma};
 
 /// The memory form of an `Fp` element: six little-endian 64-bit words whose
 /// Montgomery radix and range depend on the [`FpVector`].

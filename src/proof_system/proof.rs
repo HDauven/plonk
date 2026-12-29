@@ -442,20 +442,9 @@ pub(crate) mod alloc {
                     domain,
                 )?;
 
-            let r_0_eval = pi_eval
-                - l1_eval * alpha.square()
-                - alpha
-                    * (self.evaluations.a_eval
-                        + beta * self.evaluations.s_sigma_1_eval
-                        + gamma)
-                    * (self.evaluations.b_eval
-                        + beta * self.evaluations.s_sigma_2_eval
-                        + gamma)
-                    * (self.evaluations.c_eval
-                        + beta * self.evaluations.s_sigma_3_eval
-                        + gamma)
-                    * (self.evaluations.d_eval + gamma)
-                    * self.evaluations.z_eval;
+            let r_0_eval = self.evaluations.linearization_constant(
+                &l1_eval, &pi_eval, &alpha, &beta, &gamma,
+            );
 
             let v_deg = if bind_selectors {
                 V_MAX_DEGREE
@@ -989,6 +978,7 @@ pub(crate) mod alloc {
         Ok((l1_eval, pi_eval))
     }
 
+    #[cfg(test)]
     pub(crate) fn compute_barycentric_eval(
         evaluations: &[BlsScalar],
         point: &BlsScalar,
@@ -1565,10 +1555,7 @@ mod soundness_tests {
                 &z_poly,
                 &evals_q0,
                 &domain,
-                &t_low_poly,
-                &t_mid_poly,
-                &t_high_poly,
-                &t_fourth_poly,
+                [&t_low_poly, &t_mid_poly, &t_high_poly, &t_fourth_poly],
                 &dense_public_inputs,
             );
             let r_q0_at_z = r_poly_q0.evaluate(&z_challenge);
@@ -1631,10 +1618,7 @@ mod soundness_tests {
             &z_poly,
             &evaluations,
             &domain,
-            &t_low_poly,
-            &t_mid_poly,
-            &t_high_poly,
-            &t_fourth_poly,
+            [&t_low_poly, &t_mid_poly, &t_high_poly, &t_fourth_poly],
             &dense_public_inputs,
         );
 

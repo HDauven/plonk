@@ -23,7 +23,13 @@ use crate::proof_system::proof::Proof;
 use crate::proof_system::quotient_poly;
 use crate::proof_system::{ProverKey, VerifierKey, linearization_poly};
 use crate::transcript::TranscriptProtocol;
+#[cfg(not(feature = "std"))]
 use crate::util::batch_inversion;
+
+#[cfg(feature = "std")]
+mod permutation;
+#[cfg(feature = "std")]
+mod quotient;
 
 /// Immutable prover state shared by every clone of a [`Prover`].
 ///
@@ -49,14 +55,26 @@ pub struct Prover {
     pub(crate) transcript: Transcript,
     sigma_evaluations: Shared<[Vec<BlsScalar>; 4]>,
     domain: EvaluationDomain,
+    #[cfg(not(feature = "std"))]
     quotient_domain: EvaluationDomain,
+    #[cfg(not(feature = "std"))]
     vanishing_coset_inverses: [BlsScalar; 8],
     #[cfg(feature = "std")]
-    fast_cache:
-        Shared<std::sync::OnceLock<crate::fast_quotient::FastProverCache>>,
+    tables: Shared<std::sync::OnceLock<Tables>>,
     pub(crate) size: usize,
     pub(crate) constraints: usize,
     public_input_indexes: Vec<usize>,
+}
+
+/// Tables that speed up every proof.
+#[cfg(feature = "std")]
+struct Tables {
+    engine: crate::fr_vector::Engine,
+    /// The elements of the domain.
+    roots: Vec<crate::fast_fr::FastFr>,
+    /// Interpolates evaluations on the domain.
+    ifft: crate::fr_fft::Fft,
+    quotient: quotient::QuotientTables,
 }
 
 // The low 32 bits are deliberately all ones. Previous 32-bit decoders read
@@ -113,12 +131,15 @@ impl Prover {
         {
             return Err(dusk_bytes::Error::InvalidData.into());
         }
-        let first_period = vanishing_evaluations
-            .get(..8)
-            .ok_or(dusk_bytes::Error::InvalidData)?;
-        let mut vanishing_coset_inverses = [BlsScalar::zero(); 8];
-        vanishing_coset_inverses.copy_from_slice(first_period);
-        batch_inversion(&mut vanishing_coset_inverses);
+        #[cfg(not(feature = "std"))]
+        let vanishing_coset_inverses = {
+            let mut inverses: [_; 8] = vanishing_evaluations
+                .get(..8)
+                .and_then(|evaluations| evaluations.try_into().ok())
+                .ok_or(dusk_bytes::Error::InvalidData)?;
+            batch_inversion(&mut inverses);
+            inverses
+        };
 
         let transcript =
             Transcript::base(label.as_slice(), &verifier_key, constraints);
@@ -139,39 +160,69 @@ impl Prover {
             transcript,
             sigma_evaluations,
             domain,
+            #[cfg(not(feature = "std"))]
             quotient_domain,
+            #[cfg(not(feature = "std"))]
             vanishing_coset_inverses,
             #[cfg(feature = "std")]
-            fast_cache: Shared::default(),
+            tables: Shared::default(),
             size,
             constraints,
             public_input_indexes,
         })
     }
 
-    /// Quotient and FFT tables, built by the first proof of this prover or of
-    /// any of its clones.
+    /// Tables built by the first proof of this prover or of any of its clones.
     #[cfg(feature = "std")]
-    fn fast_cache(&self) -> &crate::fast_quotient::FastProverCache {
-        crate::util::get_or_build(&self.fast_cache, || {
-            crate::fast_quotient::FastProverCache::new(
-                &self.domain,
-                &self.quotient_domain,
-                &self.prover_key,
-                &self.vanishing_coset_inverses,
-            )
+    fn tables(&self) -> &Tables {
+        crate::util::get_or_build(&self.tables, || {
+            let domain = &self.domain;
+            let engine = crate::fr_vector::Engine::detect(self.size);
+            Tables {
+                engine,
+                roots: crate::fr_poly::powers(
+                    &BlsScalar::one(),
+                    &domain.group_gen,
+                    self.size,
+                ),
+                ifft: crate::fr_fft::Fft::new(
+                    engine,
+                    domain.log_size_of_group,
+                    &domain.group_gen_inv,
+                    &BlsScalar::one(),
+                    &domain.size_inv,
+                ),
+                quotient: quotient::QuotientTables::new(
+                    engine,
+                    domain,
+                    &self.prover_key,
+                ),
+            }
         })
     }
 
-    /// Adds `hiding_degree + 1` random coefficients times `X^n - 1` to
-    /// the interpolated witnesses, preserving every evaluation on the domain.
+    /// Adds `blinders` times `X^n - 1` to a polynomial with `n` coefficients,
+    /// preserving every evaluation on the domain.
     ///
     /// appends:
     ///
-    /// if hiding degree = 1: (b2*X^(n+1) + b1*X^n - b2*X - b1) + witnesses
-    /// if hiding degree = 2: (b3*X^(n+2) + b2*X^(n+1) + b1*X^n - b3*X^2 - b2*X
-    /// - b1) + witnesses
-    #[cfg_attr(feature = "std", allow(dead_code))]
+    /// with two blinders: (b2*X^(n+1) + b1*X^n - b2*X - b1) + witnesses
+    /// with three: (b3*X^(n+2) + b2*X^(n+1) + b1*X^n - b3*X^2 - b2*X - b1) +
+    /// witnesses
+    fn blind(
+        mut coefficients: Vec<BlsScalar>,
+        blinders: &[BlsScalar],
+    ) -> Polynomial {
+        for (i, blinder) in blinders.iter().enumerate() {
+            coefficients[i] -= blinder;
+            coefficients.push(*blinder);
+        }
+        Polynomial::from_coefficients_vec(coefficients)
+    }
+
+    /// Interpolates `witnesses` and blinds them with `hiding_degree + 1` random
+    /// scalars.
+    #[cfg(test)]
     pub(crate) fn blind_poly<R>(
         rng: &mut R,
         witnesses: &[BlsScalar],
@@ -184,33 +235,7 @@ impl Prover {
         let blinders: Vec<_> = (0..=hiding_degree)
             .map(|_| BlsScalar::random(&mut *rng))
             .collect();
-        Self::blind_poly_with_blinders(
-            witnesses, &blinders, domain, None, false,
-        )
-    }
-
-    #[cfg_attr(feature = "std", allow(dead_code))]
-    fn blind_poly_with_blinders(
-        witnesses: &[BlsScalar],
-        blinders: &[BlsScalar],
-        domain: &EvaluationDomain,
-        ifft_roots: Option<&[BlsScalar]>,
-        serial_inner: bool,
-    ) -> Polynomial {
-        let mut coefficients = match ifft_roots {
-            Some(roots) if serial_inner => {
-                domain.serial_ifft_with_roots(witnesses, roots)
-            }
-            Some(roots) => domain.ifft_with_roots(witnesses, roots),
-            None => domain.ifft(witnesses),
-        };
-
-        for (i, blinding_scalar) in blinders.iter().copied().enumerate() {
-            coefficients[i] -= blinding_scalar;
-            coefficients.push(blinding_scalar);
-        }
-
-        Polynomial::from_coefficients_vec(coefficients)
+        Self::blind(domain.ifft(witnesses), &blinders)
     }
 
     fn sample_wire_blinders<R>(rng: &mut R) -> [BlsScalar; 11]
@@ -220,47 +245,17 @@ impl Prover {
         core::array::from_fn(|_| BlsScalar::random(&mut *rng))
     }
 
-    #[cfg_attr(feature = "std", allow(dead_code))]
-    fn blind_wire_polynomials(
-        witnesses: [&[BlsScalar]; 4],
-        blinders: &[BlsScalar; 11],
-        domain: &EvaluationDomain,
-    ) -> [Polynomial; 4] {
+    /// The blinders of each wire.
+    fn split_wire_blinders(blinders: &[BlsScalar; 11]) -> [&[BlsScalar]; 4] {
         // The shifted wires a, b and d are opened at both z and z * omega.
         // Quadratic masks leave one random coefficient after those two
         // evaluations to hide the commitment. The c wire needs a linear mask.
-        let blinders = [
+        [
             &blinders[..3],
             &blinders[3..6],
             &blinders[6..8],
             &blinders[8..],
-        ];
-        let ifft_roots = domain.precompute_ifft_roots();
-        // Up to 2^15, running each of the 4 parallel wire IFFTs on its own
-        // thread without nested Rayon barriers avoids contention.
-        let serial_inner = domain.size() <= (1 << 15);
-        let blind = |i: usize| {
-            Self::blind_poly_with_blinders(
-                witnesses[i],
-                blinders[i],
-                domain,
-                Some(&ifft_roots),
-                serial_inner,
-            )
-        };
-        #[cfg(feature = "std")]
-        {
-            let ((a, b), (c, d)) = rayon::join(
-                || rayon::join(|| blind(0), || blind(1)),
-                || rayon::join(|| blind(2), || blind(3)),
-            );
-            [a, b, c, d]
-        }
-
-        #[cfg(not(feature = "std"))]
-        {
-            [blind(0), blind(1), blind(2), blind(3)]
-        }
+        ]
     }
 
     fn evaluate_polynomials<const N: usize>(
@@ -631,7 +626,18 @@ impl Prover {
         let size = self.size;
         let domain = self.domain;
         #[cfg(feature = "std")]
-        let fast_cache = self.fast_cache();
+        let tables = self.tables();
+        #[cfg(not(feature = "std"))]
+        let ifft_roots = domain.precompute_ifft_roots();
+        let interpolate = |evaluations: &[BlsScalar],
+                           blinders: &[BlsScalar]| {
+            #[cfg(feature = "std")]
+            let coefficients =
+                tables.ifft.interpolate(evaluations, blinders.len());
+            #[cfg(not(feature = "std"))]
+            let coefficients = domain.ifft_with_roots(evaluations, &ifft_roots);
+            Self::blind(coefficients, blinders)
+        };
 
         let mut transcript = self.transcript_for_version(version);
 
@@ -671,48 +677,27 @@ impl Prover {
         }
 
         let wire_blinders = Self::sample_wire_blinders(rng);
-
-        #[cfg(feature = "std")]
+        let wire_blinders = Self::split_wire_blinders(&wire_blinders);
+        let wires = [&a_scalars, &b_scalars, &c_scalars, &d_scalars];
         let [a_poly, b_poly, c_poly, d_poly] = {
-            let blinder_slices = [
-                &wire_blinders[..3],
-                &wire_blinders[3..6],
-                &wire_blinders[6..8],
-                &wire_blinders[8..],
-            ];
-            let witness_slices = [
-                a_scalars.as_slice(),
-                b_scalars.as_slice(),
-                c_scalars.as_slice(),
-                d_scalars.as_slice(),
-            ];
-            let blind_fast = |i: usize| {
-                let mut coeffs = crate::fast_fr::serial_ifft_bls_fast(
-                    witness_slices[i],
-                    &fast_cache.domain_ifft_roots,
-                    fast_cache.domain_size_inv,
-                    domain.log_size_of_group,
-                );
-                for (j, blinding_scalar) in
-                    blinder_slices[i].iter().copied().enumerate()
+            let mut polynomials = [const { Polynomial::zero() }; 4];
+            #[cfg(feature = "std")]
+            rayon::scope(|scope| {
+                for ((slot, wire), blinders) in
+                    polynomials.iter_mut().zip(wires).zip(wire_blinders)
                 {
-                    coeffs[j] -= blinding_scalar;
-                    coeffs.push(blinding_scalar);
+                    let interpolate = &interpolate;
+                    scope.spawn(move |_| *slot = interpolate(wire, blinders));
                 }
-                Polynomial::from_coefficients_vec(coeffs)
-            };
-            let ((a, b), (c, d)) = rayon::join(
-                || rayon::join(|| blind_fast(0), || blind_fast(1)),
-                || rayon::join(|| blind_fast(2), || blind_fast(3)),
-            );
-            [a, b, c, d]
+            });
+            #[cfg(not(feature = "std"))]
+            for ((slot, wire), blinders) in
+                polynomials.iter_mut().zip(wires).zip(wire_blinders)
+            {
+                *slot = interpolate(wire, blinders);
+            }
+            polynomials
         };
-        #[cfg(not(feature = "std"))]
-        let [a_poly, b_poly, c_poly, d_poly] = Self::blind_wire_polynomials(
-            [&a_scalars, &b_scalars, &c_scalars, &d_scalars],
-            &wire_blinders,
-            &domain,
-        );
         #[cfg(feature = "std")]
         let t_wire_ifft = t_start.map(|_| std::time::Instant::now());
 
@@ -721,11 +706,14 @@ impl Prover {
         #[cfg(feature = "blst-backend")]
         let wire_commitments = {
             for (wire, blinders) in [
-                (&mut a_scalars, &wire_blinders[..3]),
-                (&mut b_scalars, &wire_blinders[3..6]),
-                (&mut c_scalars, &wire_blinders[6..8]),
-                (&mut d_scalars, &wire_blinders[8..]),
-            ] {
+                &mut a_scalars,
+                &mut b_scalars,
+                &mut c_scalars,
+                &mut d_scalars,
+            ]
+            .into_iter()
+            .zip(wire_blinders)
+            {
                 wire.extend_from_slice(blinders);
             }
             let commitments = self.commit_tables.commit_wires(
@@ -776,28 +764,23 @@ impl Prover {
             c_scalars.as_slice(),
             d_scalars.as_slice(),
         ];
+        #[cfg(feature = "std")]
+        let permutation = permutation::evaluate(
+            tables.engine,
+            &tables.roots,
+            wires,
+            sigma,
+            &beta,
+            &gamma,
+        );
+        #[cfg(not(feature = "std"))]
         let permutation = prover
             .perm
             .compute_permutation_vec(&domain, wires, &beta, &gamma, sigma);
 
-        #[cfg(feature = "std")]
-        let z_poly = {
-            let blinders: [BlsScalar; 3] =
-                core::array::from_fn(|_| BlsScalar::random(&mut *rng));
-            let mut coeffs = crate::fast_fr::serial_ifft_bls_fast(
-                &permutation,
-                &fast_cache.domain_ifft_roots,
-                fast_cache.domain_size_inv,
-                domain.log_size_of_group,
-            );
-            for (j, blinding_scalar) in blinders.into_iter().enumerate() {
-                coeffs[j] -= blinding_scalar;
-                coeffs.push(blinding_scalar);
-            }
-            Polynomial::from_coefficients_vec(coeffs)
-        };
-        #[cfg(not(feature = "std"))]
-        let z_poly = Self::blind_poly(rng, &permutation, 2, &domain);
+        let blinders: [_; 3] =
+            core::array::from_fn(|_| BlsScalar::random(&mut *rng));
+        let z_poly = interpolate(&permutation, &blinders);
         #[cfg(feature = "std")]
         let t_perm = t_start.map(|_| std::time::Instant::now());
         let [z_comm] = self.commit([&z_poly])?;
@@ -827,37 +810,31 @@ impl Prover {
                 &public_inputs,
                 self.size,
             );
-            #[cfg(feature = "std")]
-            let coeffs = crate::fast_fr::serial_ifft_bls_fast(
-                &dense_public_inputs,
-                &fast_cache.domain_ifft_roots,
-                fast_cache.domain_size_inv,
-                domain.log_size_of_group,
-            );
-            #[cfg(not(feature = "std"))]
-            let coeffs = domain.ifft(&dense_public_inputs);
-            Polynomial::from_coefficients_vec(coeffs)
+            interpolate(&dense_public_inputs, &[])
         };
 
         // compute quotient polynomial
-        let wires = (&a_poly, &b_poly, &c_poly, &d_poly);
-        let args = &(
-            alpha,
-            beta,
-            gamma,
-            range_sep_challenge,
-            logic_sep_challenge,
-            fixed_base_sep_challenge,
-            var_base_sep_challenge,
-        );
         #[cfg(feature = "std")]
         let [
             mut t_low_vec,
             mut t_mid_vec,
             mut t_high_vec,
             mut t_fourth_vec,
-        ] = fast_cache
-            .compute_split_quotient(&domain, &z_poly, wires, &pi_poly, args)?;
+        ] = tables.quotient.compute(
+            &tables.ifft,
+            &quotient::Witness {
+                wires: [&a_poly, &b_poly, &c_poly, &d_poly],
+                z: &z_poly,
+                public_inputs: &pi_poly,
+                alpha,
+                beta,
+                gamma,
+                range: range_sep_challenge,
+                logic: logic_sep_challenge,
+                fixed_base: fixed_base_sep_challenge,
+                variable_base: var_base_sep_challenge,
+            },
+        );
         #[cfg(not(feature = "std"))]
         let [
             mut t_low_vec,
@@ -869,10 +846,18 @@ impl Prover {
                 &self.quotient_domain,
                 &self.prover_key,
                 &z_poly,
-                wires,
+                (&a_poly, &b_poly, &c_poly, &d_poly),
                 &pi_poly,
                 &self.vanishing_coset_inverses,
-                args,
+                &(
+                    alpha,
+                    beta,
+                    gamma,
+                    range_sep_challenge,
+                    logic_sep_challenge,
+                    fixed_base_sep_challenge,
+                    var_base_sep_challenge,
+                ),
             )?;
             let domain_size = domain.size();
             [
@@ -927,7 +912,7 @@ impl Prover {
         let z_w_challenge = z_challenge * domain.group_gen;
 
         // compute opening, shifted, and selector evaluations
-        let eval_targets: [(&Polynomial, BlsScalar); 15] = [
+        let eval_targets: [(&Polynomial, BlsScalar); 16] = [
             (&a_poly, z_challenge),
             (&b_poly, z_challenge),
             (&c_poly, z_challenge),
@@ -946,6 +931,7 @@ impl Prover {
             (&self.prover_key.arithmetic.q_c.0, z_challenge),
             (&self.prover_key.arithmetic.q_l.0, z_challenge),
             (&self.prover_key.arithmetic.q_r.0, z_challenge),
+            (&pi_poly, z_challenge),
         ];
 
         let eval_values = Self::evaluate_polynomials(&eval_targets, size);
@@ -965,6 +951,7 @@ impl Prover {
             q_c_eval,
             q_l_eval,
             q_r_eval,
+            pi_eval,
         ] = eval_values;
 
         // add opening evaluations to transcript.
@@ -1013,8 +1000,10 @@ impl Prover {
         let v_challenge = transcript.challenge_scalar(b"v_challenge");
         let v_w_challenge = transcript.challenge_scalar(b"v_w_challenge");
 
-        // compute linearization polynomial
-        let r_poly = linearization_poly::compute(
+        // The terms of the linearization polynomial, which are also those of
+        // the opening proof polynomial 'W_z(X)'. This leaves out the
+        // constant term, which has no effect on that polynomial.
+        let mut terms = linearization_poly::terms(
             &self.prover_key,
             &linearization_poly::LinearizationChallenges {
                 alpha,
@@ -1029,54 +1018,61 @@ impl Prover {
             &z_poly,
             &evaluations,
             &domain,
-            &t_low_poly,
-            &t_mid_poly,
-            &t_high_poly,
-            &t_fourth_poly,
-            &public_inputs,
+            [&t_low_poly, &t_mid_poly, &t_high_poly, &t_fourth_poly],
+        )
+        .to_vec();
+        let mut opening_eval = -evaluations.linearization_constant(
+            &domain.evaluate_first_lagrange_coefficient(z_challenge),
+            &pi_eval,
+            &alpha,
+            &beta,
+            &gamma,
         );
+        let mut power = v_challenge;
+        for (polynomial, evaluation) in [
+            (&a_poly, a_eval),
+            (&b_poly, b_eval),
+            (&c_poly, c_eval),
+            (&d_poly, d_eval),
+            (&self.prover_key.permutation.s_sigma_1.0, s_sigma_1_eval),
+            (&self.prover_key.permutation.s_sigma_2.0, s_sigma_2_eval),
+            (&self.prover_key.permutation.s_sigma_3.0, s_sigma_3_eval),
+            // Bind selector evaluations (q_*) used inside the verifier
+            // linearization commitment to their committed polynomials by
+            // including them in the same batched opening at `z`.
+            (&self.prover_key.arithmetic.q_arith.0, q_arith_eval),
+            (&self.prover_key.arithmetic.q_c.0, q_c_eval),
+            (&self.prover_key.arithmetic.q_l.0, q_l_eval),
+            (&self.prover_key.arithmetic.q_r.0, q_r_eval),
+        ] {
+            terms.push((power, polynomial));
+            opening_eval += power * evaluation;
+            power *= v_challenge;
+        }
+        // The shifted opening proof polynomial 'W_zw(X)'
+        let shifted_terms = [
+            (BlsScalar::one(), &z_poly),
+            (v_w_challenge, &a_poly),
+            (v_w_challenge.square(), &b_poly),
+            (v_w_challenge.square() * v_w_challenge, &d_poly),
+        ];
 
-        let build_w_z = || {
-            // compute the opening proof polynomial 'W_z(X)'
-            CommitKey::compute_aggregate_witness(
-                &[
-                    &r_poly,
-                    &a_poly,
-                    &b_poly,
-                    &c_poly,
-                    &d_poly,
-                    &self.prover_key.permutation.s_sigma_1.0,
-                    &self.prover_key.permutation.s_sigma_2.0,
-                    &self.prover_key.permutation.s_sigma_3.0,
-                    // Bind selector evaluations (q_*) used inside the verifier
-                    // linearization commitment to their committed polynomials
-                    // by including them in the same batched opening at `z`.
-                    &self.prover_key.arithmetic.q_arith.0,
-                    &self.prover_key.arithmetic.q_c.0,
-                    &self.prover_key.arithmetic.q_l.0,
-                    &self.prover_key.arithmetic.q_r.0,
-                ],
-                &z_challenge,
-                &v_challenge,
-            )
-        };
-
-        let build_w_zw = || {
-            // compute the shifted opening proof polynomial 'W_zw(X)'
-            CommitKey::compute_aggregate_witness(
-                &[&z_poly, &a_poly, &b_poly, &d_poly],
-                &z_w_challenge,
-                &v_w_challenge,
-            )
-        };
-
+        let open = || Polynomial::divide_combination(&terms, &z_challenge);
+        let open_shifted =
+            || Polynomial::divide_combination(&shifted_terms, &z_w_challenge).0;
         #[cfg(feature = "std")]
-        let (aggregate_witness, shifted_aggregate_witness) =
-            rayon::join(build_w_z, build_w_zw);
-
+        let ((aggregate_witness, remainder), shifted_aggregate_witness) =
+            rayon::join(open, open_shifted);
         #[cfg(not(feature = "std"))]
-        let (aggregate_witness, shifted_aggregate_witness) =
-            (build_w_z(), build_w_zw());
+        let ((aggregate_witness, remainder), shifted_aggregate_witness) =
+            (open(), open_shifted());
+
+        // This is what the verifier checks: at the random point `z`, the
+        // constraints are the quotient times the vanishing polynomial. For
+        // constraints that do not hold there is no such quotient.
+        if remainder != opening_eval {
+            return Err(Error::CircuitUnsatisfied);
+        }
 
         let [w_z_chall_comm, w_z_chall_w_comm] =
             self.commit([&aggregate_witness, &shifted_aggregate_witness])?;
@@ -1236,21 +1232,6 @@ mod tests {
 
         assert_eq!(decoded.to_bytes(), bytes);
         assert_eq!(decoded.domain, prover.domain);
-        assert_eq!(decoded.quotient_domain, prover.quotient_domain);
-        assert_eq!(
-            decoded.vanishing_coset_inverses,
-            prover.vanishing_coset_inverses
-        );
-        assert_eq!(decoded.vanishing_coset_inverses.len(), 8);
-
-        for (i, evaluation) in
-            decoded.prover_key.v_h_coset_8n().evals.iter().enumerate()
-        {
-            assert_eq!(
-                decoded.vanishing_coset_inverses[i & 7],
-                evaluation.invert().unwrap()
-            );
-        }
 
         let mut original_rng = StdRng::seed_from_u64(48);
         let mut decoded_rng = StdRng::seed_from_u64(48);
@@ -1282,15 +1263,15 @@ mod tests {
                 &prover.sigma_evaluations,
                 &clone.sigma_evaluations
             ));
-            assert!(prover.fast_cache.get().is_none());
+            assert!(prover.tables.get().is_none());
 
             // A proof by a clone fills the tables for the original, whose
             // proofs do not change.
             let proof = clone
                 .prove(&mut StdRng::seed_from_u64(52), &MinimalCircuit)
                 .expect("clone should prove");
-            let built = prover.fast_cache.get().expect("tables are shared");
-            assert!(core::ptr::eq(built, clone.fast_cache()));
+            let built = prover.tables.get().expect("tables are shared");
+            assert!(core::ptr::eq(built, clone.tables()));
             assert_eq!(
                 prover
                     .prove(&mut StdRng::seed_from_u64(52), &MinimalCircuit)
@@ -1735,28 +1716,6 @@ mod tests {
     }
 
     #[test]
-    fn precomputed_wire_blinders_preserve_rng_order() {
-        let domain = EvaluationDomain::new(8).unwrap();
-        let witnesses: Vec<_> = (0..domain.size())
-            .map(|i| BlsScalar::from(i as u64))
-            .collect();
-        let mut sequential_rng = StdRng::seed_from_u64(0x0005_16da);
-        let mut precomputed_rng = sequential_rng.clone();
-
-        let sequential = [
-            Prover::blind_poly(&mut sequential_rng, &witnesses, 2, &domain),
-            Prover::blind_poly(&mut sequential_rng, &witnesses, 2, &domain),
-            Prover::blind_poly(&mut sequential_rng, &witnesses, 1, &domain),
-            Prover::blind_poly(&mut sequential_rng, &witnesses, 2, &domain),
-        ];
-        let blinders = Prover::sample_wire_blinders(&mut precomputed_rng);
-        let precomputed =
-            Prover::blind_wire_polynomials([&witnesses; 4], &blinders, &domain);
-
-        assert_eq!(precomputed, sequential);
-    }
-
-    #[test]
     fn deterministic_v3_proof_matches_blinding_digest() {
         let mut setup_rng = StdRng::seed_from_u64(0x9235_e700);
         let pp = PublicParameters::setup(1 << 10, &mut setup_rng)
@@ -1973,9 +1932,8 @@ mod tests {
             let (prover, verifier) =
                 Compiler::compile_with_circuit(&pp, b"det-threads", &circuit)
                     .unwrap();
-            // Ensure 8n >= 16384 so parallel FFT & parallel quotient chunks
-            // run.
-            assert!(prover.quotient_domain.size() >= (1 << 14));
+            // Ensure that every parallel step has several tasks.
+            assert!(prover.size >= (1 << 11));
 
             let ref_pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(1)

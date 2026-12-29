@@ -25,10 +25,11 @@ fn wire_blinding_preserves_rows_and_required_degrees() {
         let witnesses: Vec<_> =
             (0..size).map(|i| BlsScalar::from(i as u64 + 5)).collect();
         let blinders = Prover::sample_wire_blinders(&mut rng);
-        let polynomials =
-            Prover::blind_wire_polynomials([&witnesses; 4], &blinders, &domain);
-        for (polynomial, hiding_degree) in polynomials.iter().zip([2, 2, 1, 2])
+        for (blinders, hiding_degree) in Prover::split_wire_blinders(&blinders)
+            .iter()
+            .zip([2, 2, 1, 2])
         {
+            let polynomial = Prover::blind(domain.ifft(&witnesses), blinders);
             assert_eq!(polynomial.degree(), size + hiding_degree);
             for (row, witness) in domain.elements().zip(&witnesses) {
                 assert_eq!(polynomial.evaluate(&row), *witness);

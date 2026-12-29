@@ -163,7 +163,7 @@ impl Polynomial {
     pub(crate) fn evaluate(&self, value: &BlsScalar) -> BlsScalar {
         #[cfg(feature = "std")]
         {
-            crate::fast_fr::poly_evaluate_fast(&self.coeffs, value)
+            crate::fr_poly::evaluate(&self.coeffs, value)
         }
         #[cfg(not(feature = "std"))]
         {
@@ -380,34 +380,46 @@ impl Polynomial {
         self.iter().cloned().enumerate().collect()
     }
 
-    /// Divides a [`Polynomial`] by `X - z` using Ruffini's method.
+    /// Divides the sum of `factor * polynomial` over all `terms` by `X - z`
+    /// using Ruffini's method.
     ///
-    /// Returns the quotient and discards the remainder, which is `self(z)`.
-    pub fn ruffini(&self, z: BlsScalar) -> Polynomial {
+    /// Returns the quotient and the remainder, which is the value of the sum at
+    /// `z`.
+    pub(crate) fn divide_combination(
+        terms: &[(BlsScalar, &Self)],
+        z: &BlsScalar,
+    ) -> (Self, BlsScalar) {
         #[cfg(feature = "std")]
-        {
-            Polynomial::from_coefficients_vec(
-                crate::fast_fr::poly_ruffini_fast(&self.coeffs, &z),
-            )
-        }
+        let (quotient, remainder) = {
+            let terms: Vec<_> =
+                terms.iter().map(|(factor, x)| (*factor, &x[..])).collect();
+            crate::fr_poly::divide_combination(&terms, z)
+        };
         #[cfg(not(feature = "std"))]
-        {
-            let quotient_len = self.coeffs.len().saturating_sub(1);
-            let mut quotient = Vec::with_capacity(quotient_len);
-            let mut coefficients = self.coeffs.iter().rev().take(quotient_len);
-
-            if let Some(coefficient) = coefficients.next() {
-                let mut value = *coefficient;
-                quotient.push(value);
-                for coefficient in coefficients {
-                    value = coefficient + z * value;
-                    quotient.push(value);
+        let (quotient, remainder) = {
+            let len = terms.iter().map(|(_, x)| x.len()).max().unwrap_or(0);
+            let mut coefficients = vec![BlsScalar::zero(); len];
+            for (factor, x) in terms {
+                for (sum, coefficient) in coefficients.iter_mut().zip(x.iter())
+                {
+                    *sum += factor * coefficient;
                 }
             }
+            let mut remainder = BlsScalar::zero();
+            for slot in coefficients.iter_mut().rev() {
+                let coefficient = *slot;
+                *slot = remainder;
+                remainder = remainder * z + coefficient;
+            }
+            (coefficients, remainder)
+        };
+        (Self::from_coefficients_vec(quotient), remainder)
+    }
 
-            quotient.reverse();
-            Polynomial::from_coefficients_vec(quotient)
-        }
+    /// Divides a [`Polynomial`] by `X - z`, discarding the remainder.
+    #[cfg(test)]
+    pub(crate) fn ruffini(&self, z: BlsScalar) -> Polynomial {
+        Self::divide_combination(&[(BlsScalar::one(), self)], &z).0
     }
 }
 
