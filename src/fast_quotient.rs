@@ -24,9 +24,10 @@ use rayon::prelude::*;
 
 use crate::composer::permutation::constants::{K1, K2, K3};
 use crate::error::Error;
+#[cfg(target_arch = "x86_64")]
+use crate::fast_fr::has_adx_bmi2;
 use crate::fast_fr::{
-    FastFr, bls_slice_to_fast, coset_n_fft_fast, has_adx_bmi2, mul_portable,
-    serial_ifft_fast,
+    FastFr, bls_slice_to_fast, coset_n_fft_fast, mul_portable, serial_ifft_fast,
 };
 use crate::fft::{EvaluationDomain, Polynomial};
 use crate::proof_system::ProverKey;
