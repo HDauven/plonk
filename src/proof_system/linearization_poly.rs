@@ -224,17 +224,14 @@ impl ProofEvaluations {
     }
 }
 
-/// The polynomials that make up the linearization polynomial, and the factor of
-/// each. `t_polys` are the chunks of the quotient.
+/// The scalar factors of the 16 polynomials that make up the linearization
+/// polynomial, in the order of [`terms`].
 #[cfg(feature = "alloc")]
-pub(crate) fn terms<'a>(
-    prover_key: &'a ProverKey,
+pub(crate) fn compute_scalars(
     challenges: &LinearizationChallenges,
-    z_poly: &'a Polynomial,
     evaluations: &ProofEvaluations,
     domain: &EvaluationDomain,
-    t_polys: [&'a Polynomial; 4],
-) -> [(BlsScalar, &'a Polynomial); 16] {
+) -> [BlsScalar; 16] {
     use crate::proof_system::widget::ecc::curve_addition::ProverKey as CurveAddProverKey;
     use crate::proof_system::widget::ecc::scalar_mul::fixed_base::ProverKey as FixedBaseProverKey;
     use crate::proof_system::widget::logic::ProverKey as LogicProverKey;
@@ -303,23 +300,56 @@ pub(crate) fn terms<'a>(
     let t_fourth_scalar = z_h_eval * z_three_n;
 
     [
-        (arith_q_m, &prover_key.arithmetic.q_m.0),
-        (arith_q_l, &prover_key.arithmetic.q_l.0),
-        (arith_q_r, &prover_key.arithmetic.q_r.0),
-        (arith_q_o, &prover_key.arithmetic.q_o.0),
-        (arith_q_f, &prover_key.arithmetic.q_f.0),
-        (q_arith, &prover_key.arithmetic.q_c.0),
-        (range_scalar, &prover_key.range.q_range.0),
-        (logic_scalar, &prover_key.logic.q_logic.0),
-        (fixed_scalar, &prover_key.fixed_base.q_fixed_group_add.0),
-        (var_scalar, &prover_key.variable_base.q_variable_group_add.0),
-        (z_poly_scalar, z_poly),
-        (s_sigma_4_scalar, &prover_key.permutation.s_sigma_4.0),
-        (t_low_scalar, t_polys[0]),
-        (t_mid_scalar, t_polys[1]),
-        (t_high_scalar, t_polys[2]),
-        (t_fourth_scalar, t_polys[3]),
+        arith_q_m,
+        arith_q_l,
+        arith_q_r,
+        arith_q_o,
+        arith_q_f,
+        q_arith,
+        range_scalar,
+        logic_scalar,
+        fixed_scalar,
+        var_scalar,
+        z_poly_scalar,
+        s_sigma_4_scalar,
+        t_low_scalar,
+        t_mid_scalar,
+        t_high_scalar,
+        t_fourth_scalar,
     ]
+}
+
+/// The polynomials that make up the linearization polynomial, and the factor of
+/// each. `t_polys` are the chunks of the quotient.
+#[cfg(feature = "alloc")]
+pub(crate) fn terms<'a>(
+    prover_key: &'a ProverKey,
+    challenges: &LinearizationChallenges,
+    z_poly: &'a Polynomial,
+    evaluations: &ProofEvaluations,
+    domain: &EvaluationDomain,
+    t_polys: [&'a Polynomial; 4],
+) -> [(BlsScalar, &'a Polynomial); 16] {
+    let scalars = compute_scalars(challenges, evaluations, domain);
+    let polynomials = [
+        &prover_key.arithmetic.q_m.0,
+        &prover_key.arithmetic.q_l.0,
+        &prover_key.arithmetic.q_r.0,
+        &prover_key.arithmetic.q_o.0,
+        &prover_key.arithmetic.q_f.0,
+        &prover_key.arithmetic.q_c.0,
+        &prover_key.range.q_range.0,
+        &prover_key.logic.q_logic.0,
+        &prover_key.fixed_base.q_fixed_group_add.0,
+        &prover_key.variable_base.q_variable_group_add.0,
+        z_poly,
+        &prover_key.permutation.s_sigma_4.0,
+        t_polys[0],
+        t_polys[1],
+        t_polys[2],
+        t_polys[3],
+    ];
+    core::array::from_fn(|i| (scalars[i], polynomials[i]))
 }
 
 /// Compute the linearization polynomial.

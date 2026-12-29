@@ -243,6 +243,84 @@ impl Proof {
             return Ok(::alloc::vec::Vec::new());
         }
 
+        #[cfg(feature = "gpu-cuda")]
+        if proofs.len() >= crate::gpu_cuda::GPU_DECODE_MIN_PROOFS {
+            use rayon::prelude::*;
+
+            const COMMS: usize = 11;
+            const COMM_BYTES: usize = COMMS * Commitment::SIZE;
+
+            let decoded = crate::gpu_cuda::decode_g1_on_gpu(
+                proofs.len() * COMMS,
+                |encoded| {
+                    encoded.par_chunks_exact_mut(COMMS).zip(proofs).for_each(
+                        |(encoded, proof)| {
+                            encoded
+                                .as_flattened_mut()
+                                .copy_from_slice(&proof[..COMM_BYTES]);
+                        },
+                    );
+                },
+                || {
+                    proofs
+                        .par_iter()
+                        .map(|proof| {
+                            ProofEvaluations::from_reader(
+                                &mut &proof[COMM_BYTES..],
+                            )
+                        })
+                        .collect::<Result<::alloc::vec::Vec<_>, _>>()
+                },
+                |points, evaluations| {
+                    let proofs = points
+                        .as_chunks::<COMMS>()
+                        .0
+                        .par_iter()
+                        .zip(evaluations?)
+                        .map(|(points, evaluations)| {
+                            let [
+                                a_comm,
+                                b_comm,
+                                c_comm,
+                                d_comm,
+                                z_comm,
+                                t_low_comm,
+                                t_mid_comm,
+                                t_high_comm,
+                                t_fourth_comm,
+                                w_z_chall_comm,
+                                w_z_chall_w_comm,
+                            ] = points.each_ref().map(|point| {
+                                Commitment(
+                                    crate::blst_backend::blst_p1_affine_to_g1(
+                                        point,
+                                    ),
+                                )
+                            });
+                            Proof {
+                                a_comm,
+                                b_comm,
+                                c_comm,
+                                d_comm,
+                                z_comm,
+                                t_low_comm,
+                                t_mid_comm,
+                                t_high_comm,
+                                t_fourth_comm,
+                                w_z_chall_comm,
+                                w_z_chall_w_comm,
+                                evaluations,
+                            }
+                        })
+                        .collect();
+                    Ok(proofs)
+                },
+            );
+            if let Some(decoded) = decoded {
+                return decoded.flatten();
+            }
+        }
+
         #[cfg(feature = "std")]
         {
             use rayon::prelude::*;
@@ -437,9 +515,8 @@ pub(crate) mod alloc {
             domain,
         )?;
 
-        let r_0_eval = evaluations.linearization_constant(
-            &l1_eval, &pi_eval, &alpha, &beta, &gamma,
-        );
+        let r_0_eval = evaluations
+            .linearization_constant(&l1_eval, &pi_eval, &alpha, &beta, &gamma);
 
         let v_deg = if bind_selectors {
             V_MAX_DEGREE
@@ -482,8 +559,7 @@ pub(crate) mod alloc {
         f_scalars[1] += u_vw2;
         f_scalars[3] += u_vw3;
 
-        let arith =
-            arithmetic::VerifierKey::linearization_scalars(evaluations);
+        let arith = arithmetic::VerifierKey::linearization_scalars(evaluations);
         let range_scalar = range::VerifierKey::linearization_scalar(
             &range_sep_challenge,
             evaluations,

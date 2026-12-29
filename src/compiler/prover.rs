@@ -26,6 +26,8 @@ use crate::transcript::TranscriptProtocol;
 #[cfg(not(feature = "std"))]
 use crate::util::batch_inversion;
 
+#[cfg(feature = "gpu-cuda")]
+mod gpu;
 #[cfg(feature = "std")]
 mod permutation;
 #[cfg(feature = "std")]
@@ -61,6 +63,8 @@ pub struct Prover {
     vanishing_coset_inverses: [BlsScalar; 8],
     #[cfg(feature = "std")]
     tables: Shared<std::sync::OnceLock<Tables>>,
+    #[cfg(feature = "gpu-cuda")]
+    gpu_circuit: Shared<std::sync::OnceLock<crate::gpu_cuda::GpuCircuit>>,
     pub(crate) size: usize,
     pub(crate) constraints: usize,
     public_input_indexes: Vec<usize>,
@@ -166,6 +170,8 @@ impl Prover {
             vanishing_coset_inverses,
             #[cfg(feature = "std")]
             tables: Shared::default(),
+            #[cfg(feature = "gpu-cuda")]
+            gpu_circuit: Shared::default(),
             size,
             constraints,
             public_input_indexes,
@@ -604,25 +610,66 @@ impl Prover {
         C: Circuit,
         R: RngCore + CryptoRng,
     {
-        #[cfg(feature = "std")]
-        let prof = {
-            static ENABLED: std::sync::OnceLock<bool> =
-                std::sync::OnceLock::new();
-            *ENABLED.get_or_init(|| {
-                std::env::var_os("PLONK_STAGE_PROFILE").is_some()
+        let mut profile = StageProfile::start();
+
+        let composer = Composer::prove_fast(self.constraints, circuit)?;
+        profile.mark("composer");
+
+        let mut transcript = self.transcript_for_version(version);
+
+        let public_inputs_len = composer.public_inputs.len();
+        if public_inputs_len != self.public_input_indexes.len() {
+            return Err(Error::InconsistentPublicInputsLen {
+                expected: self.public_input_indexes.len(),
+                provided: public_inputs_len,
+            });
+        }
+        let public_inputs = self
+            .public_input_indexes
+            .iter()
+            .map(|index| {
+                composer
+                    .public_input(*index)
+                    .ok_or(Error::PublicInputNotFound { index: *index })
             })
-        };
-        #[cfg(feature = "std")]
-        let t_start = if prof {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
+            .collect::<Result<Vec<_>, _>>()?;
+        public_inputs
+            .iter()
+            .for_each(|pi| transcript.append_scalar(b"pi", pi));
 
-        let prover = Composer::prove_fast(self.constraints, circuit)?;
-        #[cfg(feature = "std")]
-        let t_composer = t_start.map(|_| std::time::Instant::now());
+        let blinders = Blinders::sample(rng);
 
+        #[cfg(feature = "gpu-cuda")]
+        if let Some(proof) = self.prove_on_gpu(
+            &composer,
+            &public_inputs,
+            &blinders,
+            transcript.clone(),
+            &mut profile,
+        ) {
+            profile.finish(self.size);
+            return Ok((proof, public_inputs));
+        }
+
+        let proof = self.prove_on_cpu(
+            &composer,
+            &public_inputs,
+            &blinders,
+            transcript,
+            &mut profile,
+        )?;
+        profile.finish(self.size);
+        Ok((proof, public_inputs))
+    }
+
+    fn prove_on_cpu(
+        &self,
+        prover: &Composer,
+        public_inputs: &[BlsScalar],
+        blinders: &Blinders,
+        mut transcript: Transcript,
+        profile: &mut StageProfile,
+    ) -> Result<Proof, Error> {
         let size = self.size;
         let domain = self.domain;
         #[cfg(feature = "std")]
@@ -639,28 +686,6 @@ impl Prover {
             Self::blind(coefficients, blinders)
         };
 
-        let mut transcript = self.transcript_for_version(version);
-
-        let public_inputs_len = prover.public_inputs.len();
-        if public_inputs_len != self.public_input_indexes.len() {
-            return Err(Error::InconsistentPublicInputsLen {
-                expected: self.public_input_indexes.len(),
-                provided: public_inputs_len,
-            });
-        }
-        let public_inputs = self
-            .public_input_indexes
-            .iter()
-            .map(|index| {
-                prover
-                    .public_input(*index)
-                    .ok_or(Error::PublicInputNotFound { index: *index })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        public_inputs
-            .iter()
-            .for_each(|pi| transcript.append_scalar(b"pi", pi));
-
         // round 1
         // convert wires to padded scalars
         let mut a_scalars = vec![BlsScalar::zero(); size];
@@ -676,8 +701,7 @@ impl Prover {
             d_scalars[i] = prover[d];
         }
 
-        let wire_blinders = Self::sample_wire_blinders(rng);
-        let wire_blinders = Self::split_wire_blinders(&wire_blinders);
+        let wire_blinders = Self::split_wire_blinders(&blinders.wires);
         let wires = [&a_scalars, &b_scalars, &c_scalars, &d_scalars];
         let [a_poly, b_poly, c_poly, d_poly] = {
             let mut polynomials = [const { Polynomial::zero() }; 4];
@@ -698,8 +722,7 @@ impl Prover {
             }
             polynomials
         };
-        #[cfg(feature = "std")]
-        let t_wire_ifft = t_start.map(|_| std::time::Instant::now());
+        profile.mark("wire_ifft");
 
         // commit to wire polynomials
         // ([a(x)]_1, [b(x)]_1, [c(x)]_1, [d(x)]_1)
@@ -733,25 +756,15 @@ impl Prover {
         };
         #[cfg(not(feature = "blst-backend"))]
         let wire_commitments = None;
-        let [a_comm, b_comm, c_comm, d_comm] = match wire_commitments {
+        let wire_comms = match wire_commitments {
             Some(commitments) => commitments,
             None => self.commit([&a_poly, &b_poly, &c_poly, &d_poly])?,
         };
-        #[cfg(feature = "std")]
-        let t_wire_msm = t_start.map(|_| std::time::Instant::now());
-
-        // Add wire polynomial commitments to transcript
-        transcript.append_commitment(b"a_comm", &a_comm);
-        transcript.append_commitment(b"b_comm", &b_comm);
-        transcript.append_commitment(b"c_comm", &c_comm);
-        transcript.append_commitment(b"d_comm", &d_comm);
+        profile.mark("wire_msm");
 
         // round 2
-        // permutation challenges
-        let beta = transcript.challenge_scalar(b"beta");
-        transcript.append_scalar(b"beta", &beta);
-
-        let gamma = transcript.challenge_scalar(b"gamma");
+        let (beta, gamma) =
+            permutation_challenges(&mut transcript, &wire_comms);
         let sigma = [
             self.sigma_evaluations[0].as_slice(),
             self.sigma_evaluations[1].as_slice(),
@@ -778,27 +791,21 @@ impl Prover {
             .perm
             .compute_permutation_vec(&domain, wires, &beta, &gamma, sigma);
 
-        let blinders: [_; 3] =
-            core::array::from_fn(|_| BlsScalar::random(&mut *rng));
-        let z_poly = interpolate(&permutation, &blinders);
-        #[cfg(feature = "std")]
-        let t_perm = t_start.map(|_| std::time::Instant::now());
+        let z_poly = interpolate(&permutation, &blinders.z);
+        profile.mark("perm+z_ifft");
         let [z_comm] = self.commit([&z_poly])?;
-        #[cfg(feature = "std")]
-        let t_z_msm = t_start.map(|_| std::time::Instant::now());
-        transcript.append_commitment(b"z_comm", &z_comm);
+        profile.mark("z_msm");
 
         // round 3
-        // compute quotient challenge alpha
-        let alpha = transcript.challenge_scalar(b"alpha");
-        let range_sep_challenge =
-            transcript.challenge_scalar(b"range separation challenge");
-        let logic_sep_challenge =
-            transcript.challenge_scalar(b"logic separation challenge");
-        let fixed_base_sep_challenge =
-            transcript.challenge_scalar(b"fixed base separation challenge");
-        let var_base_sep_challenge =
-            transcript.challenge_scalar(b"variable base separation challenge");
+        let (
+            alpha,
+            beta,
+            gamma,
+            range_sep_challenge,
+            logic_sep_challenge,
+            fixed_base_sep_challenge,
+            var_base_sep_challenge,
+        ) = quotient_challenges(&mut transcript, &z_comm, beta, gamma);
 
         // compute public inputs polynomial
         let pi_poly = if public_inputs.iter().all(|pi| *pi == BlsScalar::zero())
@@ -807,7 +814,7 @@ impl Prover {
         } else {
             let dense_public_inputs = Composer::dense_public_inputs(
                 &self.public_input_indexes,
-                &public_inputs,
+                public_inputs,
                 self.size,
             );
             interpolate(&dense_public_inputs, &[])
@@ -867,13 +874,10 @@ impl Prover {
                 t_poly[3 * domain_size..].to_vec(),
             ]
         };
-        #[cfg(feature = "std")]
-        let t_quot = t_start.map(|_| std::time::Instant::now());
+        profile.mark("quot");
 
-        // select 3 blinding factors for the quotient splitted polynomials
-        let b_12 = BlsScalar::random(&mut *rng);
-        let b_13 = BlsScalar::random(&mut *rng);
-        let b_14 = BlsScalar::random(&mut *rng);
+        // blind the quotient split polynomials
+        let [b_12, b_13, b_14] = blinders.quotient;
 
         // t_low'(X) + b_12*X^n
         t_low_vec.push(b_12);
@@ -895,20 +899,17 @@ impl Prover {
         let t_fourth_poly = Polynomial::from_coefficients_vec(t_fourth_vec);
 
         // commit to split quotient polynomial
-        let [t_low_comm, t_mid_comm, t_high_comm, t_fourth_comm] = self
-            .commit([&t_low_poly, &t_mid_poly, &t_high_poly, &t_fourth_poly])?;
-        #[cfg(feature = "std")]
-        let t_quot_msm = t_start.map(|_| std::time::Instant::now());
-
-        // add quotient polynomial commitments to transcript
-        transcript.append_commitment(b"t_low_comm", &t_low_comm);
-        transcript.append_commitment(b"t_mid_comm", &t_mid_comm);
-        transcript.append_commitment(b"t_high_comm", &t_high_comm);
-        transcript.append_commitment(b"t_fourth_comm", &t_fourth_comm);
+        let t_comms = self.commit([
+            &t_low_poly,
+            &t_mid_poly,
+            &t_high_poly,
+            &t_fourth_poly,
+        ])?;
+        profile.mark("quot_msm");
 
         // round 4
         // compute evaluation challenge 'z'
-        let z_challenge = transcript.challenge_scalar(b"z_challenge");
+        let z_challenge = evaluation_challenge(&mut transcript, &t_comms);
         let z_w_challenge = z_challenge * domain.group_gen;
 
         // compute opening, shifted, and selector evaluations
@@ -953,35 +954,15 @@ impl Prover {
             q_r_eval,
             pi_eval,
         ] = eval_values;
-
-        // add opening evaluations to transcript.
-        transcript.append_scalar(b"a_eval", &a_eval);
-        transcript.append_scalar(b"b_eval", &b_eval);
-        transcript.append_scalar(b"c_eval", &c_eval);
-        transcript.append_scalar(b"d_eval", &d_eval);
-
-        transcript.append_scalar(b"s_sigma_1_eval", &s_sigma_1_eval);
-        transcript.append_scalar(b"s_sigma_2_eval", &s_sigma_2_eval);
-        transcript.append_scalar(b"s_sigma_3_eval", &s_sigma_3_eval);
-
-        transcript.append_scalar(b"z_eval", &z_eval);
-
-        // add shifted evaluations to transcript
-        transcript.append_scalar(b"a_w_eval", &a_w_eval);
-        transcript.append_scalar(b"b_w_eval", &b_w_eval);
-        transcript.append_scalar(b"d_w_eval", &d_w_eval);
-
-        // add selector evaluations to transcript.
-        transcript.append_scalar(b"q_arith_eval", &q_arith_eval);
-        transcript.append_scalar(b"q_c_eval", &q_c_eval);
-        transcript.append_scalar(b"q_l_eval", &q_l_eval);
-        transcript.append_scalar(b"q_r_eval", &q_r_eval);
-
-        let evaluations = ProofEvaluations {
+        let evaluations = proof_evaluations([
             a_eval,
             b_eval,
             c_eval,
             d_eval,
+            s_sigma_1_eval,
+            s_sigma_2_eval,
+            s_sigma_3_eval,
+            z_eval,
             a_w_eval,
             b_w_eval,
             d_w_eval,
@@ -989,16 +970,12 @@ impl Prover {
             q_c_eval,
             q_l_eval,
             q_r_eval,
-            s_sigma_1_eval,
-            s_sigma_2_eval,
-            s_sigma_3_eval,
-            z_eval,
-        };
+        ]);
 
         // round 5
         // compute the opening challenges 'v' and 'v_w'
-        let v_challenge = transcript.challenge_scalar(b"v_challenge");
-        let v_w_challenge = transcript.challenge_scalar(b"v_w_challenge");
+        let (v_challenge, v_w_challenge) =
+            opening_challenges(&mut transcript, &evaluations);
 
         // The terms of the linearization polynomial, which are also those of
         // the opening proof polynomial 'W_z(X)'. This leaves out the
@@ -1074,67 +1051,282 @@ impl Prover {
             return Err(Error::CircuitUnsatisfied);
         }
 
-        let [w_z_chall_comm, w_z_chall_w_comm] =
+        let opening_comms =
             self.commit([&aggregate_witness, &shifted_aggregate_witness])?;
+        profile.mark("r4+r5");
 
-        #[cfg(feature = "std")]
-        if let (
-            Some(t0),
-            Some(tc),
-            Some(twi),
-            Some(twm),
-            Some(tp),
-            Some(tzm),
-            Some(tq),
-            Some(tqm),
-        ) = (
-            t_start,
-            t_composer,
-            t_wire_ifft,
-            t_wire_msm,
-            t_perm,
-            t_z_msm,
-            t_quot,
-            t_quot_msm,
-        ) {
-            let tend = std::time::Instant::now();
-            let ms = |a: std::time::Instant, b: std::time::Instant| {
-                b.duration_since(a).as_secs_f64() * 1e3
-            };
-            std::eprintln!(
-                "[stage n={size:5}] total={:6.2}ms | composer={:5.2} wire_ifft={:5.2} wire_msm={:5.2} perm+z_ifft={:5.2} z_msm={:5.2} quot={:6.2} quot_msm={:5.2} r4+r5={:5.2}",
-                ms(t0, tend),
-                ms(t0, tc),
-                ms(tc, twi),
-                ms(twi, twm),
-                ms(twm, tp),
-                ms(tp, tzm),
-                ms(tzm, tq),
-                ms(tq, tqm),
-                ms(tqm, tend),
-            );
-        }
-
-        let proof = Proof {
-            a_comm,
-            b_comm,
-            c_comm,
-            d_comm,
-
+        Ok(assemble_proof(
+            wire_comms,
             z_comm,
-
-            t_low_comm,
-            t_mid_comm,
-            t_high_comm,
-            t_fourth_comm,
-
-            w_z_chall_comm,
-            w_z_chall_w_comm,
-
+            t_comms,
+            opening_comms,
             evaluations,
-        };
+        ))
+    }
 
-        Ok((proof, public_inputs))
+    /// Scalars of the 24 polynomials whose sum the opening proof at `z` divides
+    /// by `X - z`: the 16 of [`linearization_poly::compute_scalars`], then
+    /// `a, b, c, d, s_sigma_1, s_sigma_2, s_sigma_3, q_arith`.
+    #[cfg(feature = "gpu-cuda")]
+    fn opening_scalars(
+        &self,
+        challenges: &crate::gpu_cuda::QuotientChallenges,
+        z: &BlsScalar,
+        evaluations: &ProofEvaluations,
+        v: &BlsScalar,
+    ) -> [BlsScalar; 24] {
+        let &(alpha, beta, gamma, range, logic, fixed_base, variable_base) =
+            challenges;
+        let linearization = linearization_poly::compute_scalars(
+            &linearization_poly::LinearizationChallenges {
+                alpha,
+                beta,
+                gamma,
+                range_separation: range,
+                logic_separation: logic,
+                fixed_base_separation: fixed_base,
+                variable_base_separation: variable_base,
+                z: *z,
+            },
+            evaluations,
+            &self.domain,
+        );
+        let v_powers = crate::util::powers_of(v, 11);
+        let mut scalars = [BlsScalar::zero(); 24];
+        scalars[..16].copy_from_slice(&linearization);
+        scalars[16..].copy_from_slice(&v_powers[1..9]);
+        scalars[5] += v_powers[9];
+        scalars[1] += v_powers[10];
+        scalars[2] += v_powers[11];
+        scalars
+    }
+}
+
+/// The random scalars of a proof.
+struct Blinders {
+    /// 3 for `a`, 3 for `b`, 2 for `c` and 3 for `d`.
+    wires: [BlsScalar; 11],
+    z: [BlsScalar; 3],
+    /// `b_12`, `b_13` and `b_14`, which join the parts of the quotient.
+    quotient: [BlsScalar; 3],
+}
+
+impl Blinders {
+    /// The order of the samples is part of the proofs that the tests pin.
+    fn sample<R>(rng: &mut R) -> Self
+    where
+        R: RngCore + CryptoRng,
+    {
+        Self {
+            wires: Prover::sample_wire_blinders(rng),
+            z: core::array::from_fn(|_| BlsScalar::random(&mut *rng)),
+            quotient: core::array::from_fn(|_| BlsScalar::random(&mut *rng)),
+        }
+    }
+}
+
+/// Adds the wire commitments and returns `beta` and `gamma`.
+fn permutation_challenges(
+    transcript: &mut Transcript,
+    [a_comm, b_comm, c_comm, d_comm]: &[Commitment; 4],
+) -> (BlsScalar, BlsScalar) {
+    transcript.append_commitment(b"a_comm", a_comm);
+    transcript.append_commitment(b"b_comm", b_comm);
+    transcript.append_commitment(b"c_comm", c_comm);
+    transcript.append_commitment(b"d_comm", d_comm);
+
+    let beta = transcript.challenge_scalar(b"beta");
+    transcript.append_scalar(b"beta", &beta);
+    let gamma = transcript.challenge_scalar(b"gamma");
+    (beta, gamma)
+}
+
+/// Adds the commitment to `z` and returns all challenges of the quotient.
+fn quotient_challenges(
+    transcript: &mut Transcript,
+    z_comm: &Commitment,
+    beta: BlsScalar,
+    gamma: BlsScalar,
+) -> (
+    BlsScalar,
+    BlsScalar,
+    BlsScalar,
+    BlsScalar,
+    BlsScalar,
+    BlsScalar,
+    BlsScalar,
+) {
+    transcript.append_commitment(b"z_comm", z_comm);
+    (
+        transcript.challenge_scalar(b"alpha"),
+        beta,
+        gamma,
+        transcript.challenge_scalar(b"range separation challenge"),
+        transcript.challenge_scalar(b"logic separation challenge"),
+        transcript.challenge_scalar(b"fixed base separation challenge"),
+        transcript.challenge_scalar(b"variable base separation challenge"),
+    )
+}
+
+/// Adds the commitments to the parts of the quotient and returns `z`.
+fn evaluation_challenge(
+    transcript: &mut Transcript,
+    [t_low_comm, t_mid_comm, t_high_comm, t_fourth_comm]: &[Commitment; 4],
+) -> BlsScalar {
+    transcript.append_commitment(b"t_low_comm", t_low_comm);
+    transcript.append_commitment(b"t_mid_comm", t_mid_comm);
+    transcript.append_commitment(b"t_high_comm", t_high_comm);
+    transcript.append_commitment(b"t_fourth_comm", t_fourth_comm);
+    transcript.challenge_scalar(b"z_challenge")
+}
+
+/// Builds [`ProofEvaluations`] from the 15 evaluations in transcript order.
+fn proof_evaluations(evals: [BlsScalar; 15]) -> ProofEvaluations {
+    let [
+        a_eval,
+        b_eval,
+        c_eval,
+        d_eval,
+        s_sigma_1_eval,
+        s_sigma_2_eval,
+        s_sigma_3_eval,
+        z_eval,
+        a_w_eval,
+        b_w_eval,
+        d_w_eval,
+        q_arith_eval,
+        q_c_eval,
+        q_l_eval,
+        q_r_eval,
+    ] = evals;
+    ProofEvaluations {
+        a_eval,
+        b_eval,
+        c_eval,
+        d_eval,
+        a_w_eval,
+        b_w_eval,
+        d_w_eval,
+        q_arith_eval,
+        q_c_eval,
+        q_l_eval,
+        q_r_eval,
+        s_sigma_1_eval,
+        s_sigma_2_eval,
+        s_sigma_3_eval,
+        z_eval,
+    }
+}
+
+/// Adds all evaluations to the transcript and returns `(v, v_w)`.
+fn opening_challenges(
+    transcript: &mut Transcript,
+    evaluations: &ProofEvaluations,
+) -> (BlsScalar, BlsScalar) {
+    transcript.append_scalar(b"a_eval", &evaluations.a_eval);
+    transcript.append_scalar(b"b_eval", &evaluations.b_eval);
+    transcript.append_scalar(b"c_eval", &evaluations.c_eval);
+    transcript.append_scalar(b"d_eval", &evaluations.d_eval);
+
+    transcript.append_scalar(b"s_sigma_1_eval", &evaluations.s_sigma_1_eval);
+    transcript.append_scalar(b"s_sigma_2_eval", &evaluations.s_sigma_2_eval);
+    transcript.append_scalar(b"s_sigma_3_eval", &evaluations.s_sigma_3_eval);
+
+    transcript.append_scalar(b"z_eval", &evaluations.z_eval);
+
+    transcript.append_scalar(b"a_w_eval", &evaluations.a_w_eval);
+    transcript.append_scalar(b"b_w_eval", &evaluations.b_w_eval);
+    transcript.append_scalar(b"d_w_eval", &evaluations.d_w_eval);
+
+    transcript.append_scalar(b"q_arith_eval", &evaluations.q_arith_eval);
+    transcript.append_scalar(b"q_c_eval", &evaluations.q_c_eval);
+    transcript.append_scalar(b"q_l_eval", &evaluations.q_l_eval);
+    transcript.append_scalar(b"q_r_eval", &evaluations.q_r_eval);
+
+    (
+        transcript.challenge_scalar(b"v_challenge"),
+        transcript.challenge_scalar(b"v_w_challenge"),
+    )
+}
+
+fn assemble_proof(
+    [a_comm, b_comm, c_comm, d_comm]: [Commitment; 4],
+    z_comm: Commitment,
+    [t_low_comm, t_mid_comm, t_high_comm, t_fourth_comm]: [Commitment; 4],
+    [w_z_chall_comm, w_z_chall_w_comm]: [Commitment; 2],
+    evaluations: ProofEvaluations,
+) -> Proof {
+    Proof {
+        a_comm,
+        b_comm,
+        c_comm,
+        d_comm,
+        z_comm,
+        t_low_comm,
+        t_mid_comm,
+        t_high_comm,
+        t_fourth_comm,
+        w_z_chall_comm,
+        w_z_chall_w_comm,
+        evaluations,
+    }
+}
+
+/// Optional per-stage profiler enabled via `PLONK_STAGE_PROFILE=1`.
+struct StageProfile {
+    #[cfg(feature = "std")]
+    start: Option<std::time::Instant>,
+    #[cfg(feature = "std")]
+    last: Option<std::time::Instant>,
+    #[cfg(feature = "std")]
+    marks: Vec<(&'static str, f64)>,
+}
+
+impl StageProfile {
+    fn start() -> Self {
+        #[cfg(feature = "std")]
+        {
+            static ENABLED: std::sync::OnceLock<bool> =
+                std::sync::OnceLock::new();
+            let enabled = *ENABLED.get_or_init(|| {
+                std::env::var_os("PLONK_STAGE_PROFILE").is_some()
+            });
+            let now = enabled.then(std::time::Instant::now);
+            Self {
+                start: now,
+                last: now,
+                marks: Vec::new(),
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        Self {}
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        #[cfg(feature = "std")]
+        if let Some(prev) = self.last {
+            let now = std::time::Instant::now();
+            self.marks
+                .push((name, now.duration_since(prev).as_secs_f64() * 1e3));
+            self.last = Some(now);
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = name;
+    }
+
+    fn finish(&self, size: usize) {
+        #[cfg(feature = "std")]
+        if let (Some(start), Some(last)) = (self.start, self.last) {
+            let total = last.duration_since(start).as_secs_f64() * 1e3;
+            let mut line =
+                alloc::format!("[stage n={size:5}] total={total:6.2}ms |");
+            for (name, ms) in &self.marks {
+                line.push_str(&alloc::format!(" {name}={ms:5.2}"));
+            }
+            std::eprintln!("{line}");
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = size;
     }
 }
 

@@ -14,7 +14,13 @@ use super::PlonkVersion;
 use crate::commitment_scheme::OpeningKey;
 use crate::error::Error;
 use crate::fft::EvaluationDomain;
+#[cfg(feature = "gpu-cuda")]
+use crate::proof_system::linearization_poly::ProofEvaluations;
 use crate::proof_system::proof::alloc::PreparedVerification;
+#[cfg(feature = "gpu-cuda")]
+use crate::proof_system::proof::alloc::{
+    EncodedCommitments, prepare_verification,
+};
 #[cfg(not(feature = "blst-backend"))]
 use crate::proof_system::verifier_msm::msm_public_variable_base;
 use crate::proof_system::verifier_msm::{
@@ -435,6 +441,13 @@ impl Verifier {
     {
         self.check_public_input_lens(items)?;
 
+        #[cfg(feature = "gpu-cuda")]
+        if items.len() >= crate::gpu_cuda::GPU_DECODE_MIN_PROOFS
+            && let Some(result) = self.verify_encoded_on_gpu(items, version)
+        {
+            return result;
+        }
+
         let encoded: Vec<_> = items.iter().map(|(proof, _)| **proof).collect();
         let proofs = Proof::from_bytes_batch(&encoded)?;
         let items: Vec<_> = proofs
@@ -443,6 +456,80 @@ impl Verifier {
             .map(|(proof, (_, public_inputs))| (proof, public_inputs.as_ref()))
             .collect();
         self.verify_batch_with_version(&items, version)
+    }
+
+    /// Verifies encoded proofs without moving their points off the GPU, or
+    /// returns `None` to leave them to the CPU.
+    #[cfg(feature = "gpu-cuda")]
+    fn verify_encoded_on_gpu<P>(
+        &self,
+        items: &[(&[u8; Proof::SIZE], P)],
+        version: PlonkVersion,
+    ) -> Option<Result<(), Error>>
+    where
+        P: AsRef<[BlsScalar]> + Sync,
+    {
+        use rayon::prelude::*;
+
+        crate::blst_backend::verify_encoded_batch_on_gpu(
+            items.len() * DYNAMIC_POINT_COUNT,
+            |encoded| {
+                arrange_batch(encoded, |i| *Proof::split_encoding(items[i].0).0)
+            },
+            // The transcripts only need the encoding, so the CPU replays them
+            // while the GPU decodes the points.
+            || {
+                let evaluations = |proof| {
+                    ProofEvaluations::from_slice(Proof::split_encoding(proof).1)
+                };
+                let prepared = items
+                    .par_iter()
+                    .map(|(proof, public_inputs)| {
+                        self.prepare_encoded(
+                            Proof::split_encoding(proof).0,
+                            &evaluations(proof)?,
+                            public_inputs.as_ref(),
+                            version,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+                    // A malformed proof takes precedence over an invalid one.
+                    .map_err(|error| {
+                        let mut proofs = items.iter().map(|(proof, _)| *proof);
+                        proofs
+                            .find_map(|proof| evaluations(proof).err())
+                            .map_or(error, Error::from)
+                    })?;
+                Ok(self.combine_batch(&prepared, version))
+            },
+            &self.static_tables.blst,
+            &self.opening_key.blst_lines_x_h,
+            &self.opening_key.blst_lines_h,
+        )
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn prepare_encoded(
+        &self,
+        commitments: &EncodedCommitments,
+        evaluations: &ProofEvaluations,
+        public_inputs: &[BlsScalar],
+        version: PlonkVersion,
+    ) -> Result<PreparedVerification, Error> {
+        let mut transcript = self.transcript_for_version(version);
+        for pi in public_inputs {
+            transcript.append_scalar(b"pi", pi);
+        }
+        let bind_selectors = !matches!(version, PlonkVersion::V1);
+        prepare_verification(
+            commitments,
+            evaluations,
+            &mut transcript,
+            &self.domain,
+            &self.public_input_roots,
+            public_inputs,
+            bind_selectors,
+        )
     }
 
     fn check_public_input_lens<T, P>(
@@ -1237,6 +1324,14 @@ mod tests {
             expected,
             "{case}"
         );
+        #[cfg(feature = "gpu-cuda")]
+        if crate::gpu_cuda::is_gpu_available() {
+            assert_eq!(
+                verifier.verify_encoded_on_gpu(&items, version),
+                Some(expected.clone()),
+                "{case}, on the GPU"
+            );
+        }
 
         let encoded: Vec<_> = batch.iter().map(|(proof, _)| *proof).collect();
         let separate = Proof::from_bytes_batch(&encoded)
