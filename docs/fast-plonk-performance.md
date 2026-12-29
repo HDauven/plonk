@@ -4,7 +4,7 @@
 
 ## Summary
 
-This note documents the architecture, algebraic methods, and measured performance of two optimization branches of `dusk-plonk` over BLS12-381: a vectorized CPU implementation (`fast-plonk`, commit `8db983f`) and a zero-dependency CUDA/PTX backend (`gpu-cuda`, commit `39062e8`). Both preserve the Dusk PLONK V3 wire format, Merlin transcript schedule, blinding degrees, and exact proof bytes of upstream `dusk-network/plonk` (`master`, `750d38d`), verified against pinned BLAKE2b-512 digests at $2^{12}$, $2^{14}$, and $2^{16}$ gates.
+This note documents the architecture, algebraic methods, and measured performance of two optimization layers of `dusk-plonk` over BLS12-381: a vectorized CPU implementation (`fast-plonk`, commit `8db983f`) and an opt-in zero-dependency CUDA/PTX backend (`gpu-cuda`, unified on top of `fast-plonk` at `6d6a825`). Both preserve the Dusk PLONK V3 wire format, Merlin transcript schedule, blinding degrees, and exact proof bytes of upstream `dusk-network/plonk` (`master`, `750d38d`), verified against pinned BLAKE2b-512 digests at $2^{12}$, $2^{14}$, and $2^{16}$ gates.
 
 The gains come from five architectural changes applied without altering the proof system:
 
@@ -16,7 +16,7 @@ The gains come from five architectural changes applied without altering the proo
 
 On an Intel Core Ultra 9 275HX (20 threads, `--profile bench`), steady-state proving of a $2^{16}$-gate mixed circuit drops from 1,714.7 ms on `master` to 118.9 ms on CPU (`14.4×`), and from 2,073.6 ms (earlier baseline) to 25.87 ms on an RTX 5070 Ti Laptop GPU (`80.2×`). On an 8-vCPU AMD EPYC Genoa host with AVX-512 IFMA, $2^{16}$-gate CPU proving drops from 3,428.8 ms to 199.1 ms (`17.2×`). Single verification drops from 2,062 µs to 631 µs on CPU (`3.3×`). Verifying 4,096 proofs drops to 28.23 ms on CPU (6.9 µs/proof, decoded) and to 14.15 ms end-to-end from encoded bytes on the RTX 5070 Ti (3.5 µs/proof, `990×` against 4,096 serial upstream decodes and verifications).
 
-The two branches currently sit on separate bases: `gpu-cuda` (`39062e8`) is stacked on the pre-SIMD `08c38d2` CPU base, while `fast-plonk` (`8db983f`) carries the SIMD CPU engine and four-coset quotient. Section 7 keeps their measurement sessions strictly separate.
+`gpu-cuda` (`6d6a825`) stacks directly on `fast-plonk` (`f8c1891`), so GPU builds fall back to the SIMD CPU engine when no GPU is present or below dispatch thresholds. The GPU benchmark session in Section 7.2 was recorded on the same PTX kernels prior to rebasing onto the SIMD CPU engine (over the pre-SIMD `08c38d2` CPU base), so Sections 7.1 and 7.2 keep their measurement sessions strictly separate.
 
 ---
 
@@ -386,9 +386,9 @@ Stage medians at $2^{16}$ gates (8 proofs, `PLONK_STAGE_PROFILE=1`, summing to 1
 
 `verify_batch` on Genoa takes 1.45 ms (16 proofs), 5.95 ms (256), and 42.89 ms (4,096). Single verification is quoted on one thread because waking a second vCPU on a shared VM can exceed the verification itself.
 
-### 7.2 GPU Proving and Verification (`gpu-cuda` at `d3e67a9` / `39062e8`)
+### 7.2 GPU Proving and Verification (`gpu-cuda`, `6d6a825`)
 
-Measured on an NVIDIA GeForce RTX 5070 Ti Laptop GPU (12 GB GDDR7, SM 12.0, driver `591.86`) paired with the 275HX (20 threads, exclusive). GPU medians pool 3 processes (21 for batch verification). CPU fallback columns (`PLONK_CUDA_DEVICE=99`) reflect the pre-SIMD `08c38d2`-based CPU code on the `gpu-cuda` branch.
+Measured on an NVIDIA GeForce RTX 5070 Ti Laptop GPU (12 GB GDDR7, SM 12.0, driver `591.86`) paired with the 275HX (20 threads, exclusive) prior to rebasing onto the SIMD CPU engine (PTX kernels unchanged in `6d6a825`). GPU medians pool 3 processes (21 for batch verification). CPU fallback columns (`PLONK_CUDA_DEVICE=99`) in that session reflect the pre-SIMD `08c38d2`-based CPU code; on the unified `6d6a825` branch, fallback uses the SIMD CPU engine from Section 7.1.
 
 | Gates | Upstream `750d38d` | CPU fallback (`gpu-cuda`) | CUDA (min) | vs upstream |
 |---|---:|---:|---:|---:|
@@ -398,7 +398,7 @@ Measured on an NVIDIA GeForce RTX 5070 Ti Laptop GPU (12 GB GDDR7, SM 12.0, driv
 | $2^{15}$ | 1,074.70 ms | 224.28 ms | **15.05 ms** (14.43) | **71.4×** |
 | $2^{16}$ | 2,073.60 ms | 389.35 ms | **25.87 ms** (24.93) | **80.2×** |
 
-At $2^{16}$ gates (`PLONK_STAGE_PROFILE=1`, separate run totaling 26.1 ms): `composer` 4.3 ms (CPU), `gpu_wires` 5.9 ms, `gpu_perm` 2.5 ms, `gpu_quot` 9.2 ms, `gpu_evals` + `gpu_open` 4.0 ms. Pure CUDA-event kernel time (`PLONK_GPU_PROFILE=1` at `dcd7e3a`; PTX unchanged through `39062e8`) totals **4.72 ms** at $2^{12}$ and **19.17 ms** at $2^{16}$, dominated by MSMs (bucket additions 8.78 ms, bucket sums 2.65 ms, digits/sort/tasks 1.39 ms; quotient eval 2.56 ms; NTTs 2.13 ms; openings/evals 0.88 ms; permutation 0.55 ms; wire/blinding/split 0.23 ms). Cold setup for the first proof of a `Prover` adds 21 ms of GPU time at $2^{16}$ plus uploads.
+At $2^{16}$ gates (`PLONK_STAGE_PROFILE=1`, separate run totaling 26.1 ms): `composer` 4.3 ms (CPU), `gpu_wires` 5.9 ms, `gpu_perm` 2.5 ms, `gpu_quot` 9.2 ms, `gpu_evals` + `gpu_open` 4.0 ms. Pure CUDA-event kernel time (`PLONK_GPU_PROFILE=1`; PTX unchanged in `6d6a825`) totals **4.72 ms** at $2^{12}$ and **19.17 ms** at $2^{16}$, dominated by MSMs (bucket additions 8.78 ms, bucket sums 2.65 ms, digits/sort/tasks 1.39 ms; quotient eval 2.56 ms; NTTs 2.13 ms; openings/evals 0.88 ms; permutation 0.55 ms; wire/blinding/split 0.23 ms). Cold setup for the first proof of a `Prover` adds 21 ms of GPU time at $2^{16}$ plus uploads.
 
 | Batch Operation (32 PI) | Proofs | Upstream estimate* | CPU fallback (`gpu-cuda`) | CUDA (µs/proof) | vs upstream |
 |---|---:|---:|---:|---:|---:|

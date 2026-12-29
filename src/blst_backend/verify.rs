@@ -6,13 +6,21 @@
 
 //! The pairing check of proofs.
 
+#[cfg(feature = "gpu-cuda")]
+use blst::blst_p1_add_or_double;
 use blst::{
     blst_fp6, blst_fp12, blst_fp12_finalverify, blst_miller_loop_lines,
     blst_p1, blst_p1_affine, blst_p1_affine_is_inf, blst_p1_to_affine,
 };
 use dusk_bls12_381::{BlsScalar, G1Affine};
 
+#[cfg(feature = "gpu-cuda")]
+use super::msm_small::Comb;
 use super::msm_small::{CombTerms, msm};
+#[cfg(feature = "gpu-cuda")]
+use crate::compiler::BatchScalars;
+#[cfg(feature = "gpu-cuda")]
+use crate::error::Error;
 
 /// Checks the pairing equation of one or more proofs, given their points and
 /// the scalars of these in both of its G1 sums. The left sum only covers the
@@ -25,6 +33,16 @@ pub(crate) fn verify_blst(
     lines_x_h: &[blst_fp6; 68],
     lines_h: &[blst_fp6; 68],
 ) -> bool {
+    #[cfg(feature = "gpu-cuda")]
+    if points.len() >= crate::gpu_cuda::GPU_VERIFY_MSM_MIN_LEN
+        && let Some((sums, static_sum)) =
+            crate::gpu_cuda::msms_on_gpu(points, [left, right], || {
+                fixed.map(|terms| msm(&[], &[], Some(terms)))
+            })
+    {
+        return sums_are_paired(sums, static_sum, lines_x_h, lines_h);
+    }
+
     let left = || {
         let sum = msm(&points[..left.len()], left, None);
         miller_loop(&sum, lines_x_h)
@@ -36,6 +54,67 @@ pub(crate) fn verify_blst(
         (left(), right())
     };
     pairings_are_equal(left, right)
+}
+
+/// Decodes the points of a batch on the GPU and checks its pairing equation as
+/// [`verify_blst`]. `encode` writes the encoded points, and `scalars` runs
+/// while the GPU decodes them.
+///
+/// Returns `None` if the GPU cannot do it.
+#[cfg(feature = "gpu-cuda")]
+pub(crate) fn verify_encoded_batch_on_gpu(
+    count: usize,
+    encode: impl FnOnce(&mut [[u8; 48]]),
+    scalars: impl FnOnce() -> Result<BatchScalars, Error>,
+    static_table: &Comb,
+    lines_x_h: &[blst_fp6; 68],
+    lines_h: &[blst_fp6; 68],
+) -> Option<Result<(), Error>> {
+    let sums = crate::gpu_cuda::decode_and_msms_on_gpu(
+        count,
+        encode,
+        || {
+            scalars().map(|scalars| {
+                ([scalars.left, scalars.right], scalars.static_scalars)
+            })
+        },
+        |scalars| msm(&[], &[], Some((static_table, &scalars))),
+    )?;
+    Some(sums.and_then(|(sums, static_sum)| {
+        sums_are_paired(sums, Some(static_sum), lines_x_h, lines_h)
+            .then_some(())
+            .ok_or(Error::ProofVerificationError)
+    }))
+}
+
+/// Checks the pairing equation of two sums.
+#[cfg(feature = "gpu-cuda")]
+fn sums_are_paired(
+    [left, right]: [blst_p1; 2],
+    static_sum: Option<blst_p1>,
+    lines_x_h: &[blst_fp6; 68],
+    lines_h: &[blst_fp6; 68],
+) -> bool {
+    let (left, right) = rayon::join(
+        || miller_loop(&left, lines_x_h),
+        || right_miller_loop(right, static_sum, lines_h),
+    );
+    pairings_are_equal(left, right)
+}
+
+#[cfg(feature = "gpu-cuda")]
+fn right_miller_loop(
+    mut right: blst_p1,
+    static_sum: Option<blst_p1>,
+    lines_h: &[blst_fp6; 68],
+) -> Option<blst_fp12> {
+    if let Some(static_sum) = static_sum {
+        let sum = &raw mut right;
+        // SAFETY: valid Jacobian points, and `blst` allows the output to alias
+        // an input.
+        unsafe { blst_p1_add_or_double(sum, sum, &static_sum) };
+    }
+    miller_loop(&right, lines_h)
 }
 
 /// Returns the Miller loop of a point with precomputed lines, or `None` for the

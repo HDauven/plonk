@@ -14,7 +14,13 @@ use super::PlonkVersion;
 use crate::commitment_scheme::OpeningKey;
 use crate::error::Error;
 use crate::fft::EvaluationDomain;
+#[cfg(feature = "gpu-cuda")]
+use crate::proof_system::linearization_poly::ProofEvaluations;
 use crate::proof_system::proof::alloc::PreparedVerification;
+#[cfg(feature = "gpu-cuda")]
+use crate::proof_system::proof::alloc::{
+    EncodedCommitments, prepare_verification,
+};
 #[cfg(not(feature = "blst-backend"))]
 use crate::proof_system::verifier_msm::msm_public_variable_base;
 use crate::proof_system::verifier_msm::{
@@ -353,15 +359,7 @@ impl Verifier {
             );
         }
 
-        for (_, pi) in items {
-            let pi = pi.as_ref();
-            if pi.len() != self.public_input_indexes.len() {
-                return Err(Error::InconsistentPublicInputsLen {
-                    expected: self.public_input_indexes.len(),
-                    provided: pi.len(),
-                });
-            }
-        }
+        self.check_public_input_lens(items)?;
 
         let proofs: Vec<_> = items.iter().map(|(proof, _)| *proof).collect();
         let (prepared, points) = join(
@@ -400,6 +398,157 @@ impl Verifier {
             let left = -msm_public_variable_base(&points[..left.len()], &left);
             let right = msm_public_variable_base(&points, &right);
             Proof::verify_pairing(&self.opening_key, left, right)
+        }
+    }
+
+    /// Verify a batch of encoded proofs for this circuit using the current
+    /// (latest) verification behavior.
+    ///
+    /// See [`Self::verify_batch_from_bytes_with_version`].
+    pub fn verify_batch_from_bytes<P>(
+        &self,
+        items: &[(&[u8; Proof::SIZE], P)],
+    ) -> Result<(), Error>
+    where
+        P: AsRef<[BlsScalar]> + Sync,
+    {
+        self.verify_batch_from_bytes_with_version(
+            items,
+            PlonkVersion::current(),
+        )
+    }
+
+    /// Verify a batch of encoded proofs for this circuit using an explicitly
+    /// selected version.
+    ///
+    /// Has the result of [`Proof::from_bytes_batch`] followed by
+    /// [`Self::verify_batch_with_version`], and with the `gpu-cuda` feature and
+    /// a usable GPU decodes and verifies large batches directly in device
+    /// memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InconsistentPublicInputsLen`] for a wrong number of
+    /// public inputs, or else [`Error::BytesError`] if a proof is malformed, or
+    /// else [`Error::ProofVerificationError`] if a proof is invalid.
+    pub fn verify_batch_from_bytes_with_version<P>(
+        &self,
+        items: &[(&[u8; Proof::SIZE], P)],
+        version: PlonkVersion,
+    ) -> Result<(), Error>
+    where
+        P: AsRef<[BlsScalar]> + Sync,
+    {
+        self.check_public_input_lens(items)?;
+
+        #[cfg(feature = "gpu-cuda")]
+        if items.len() >= crate::gpu_cuda::GPU_DECODE_MIN_PROOFS
+            && let Some(result) = self.verify_encoded_on_gpu(items, version)
+        {
+            return result;
+        }
+
+        let encoded: Vec<_> = items.iter().map(|(proof, _)| **proof).collect();
+        let proofs = Proof::from_bytes_batch(&encoded)?;
+        let items: Vec<_> = proofs
+            .iter()
+            .zip(items)
+            .map(|(proof, (_, public_inputs))| (proof, public_inputs.as_ref()))
+            .collect();
+        self.verify_batch_with_version(&items, version)
+    }
+
+    /// Verifies encoded proofs without moving their points off the GPU, or
+    /// returns `None` to leave them to the CPU.
+    #[cfg(feature = "gpu-cuda")]
+    fn verify_encoded_on_gpu<P>(
+        &self,
+        items: &[(&[u8; Proof::SIZE], P)],
+        version: PlonkVersion,
+    ) -> Option<Result<(), Error>>
+    where
+        P: AsRef<[BlsScalar]> + Sync,
+    {
+        use rayon::prelude::*;
+
+        crate::blst_backend::verify_encoded_batch_on_gpu(
+            items.len() * DYNAMIC_POINT_COUNT,
+            |encoded| {
+                arrange_batch(encoded, |i| *Proof::split_encoding(items[i].0).0)
+            },
+            // The transcripts only need the encoding, so the CPU replays them
+            // while the GPU decodes the points.
+            || {
+                let evaluations = |proof| {
+                    ProofEvaluations::from_slice(Proof::split_encoding(proof).1)
+                };
+                let prepared = items
+                    .par_iter()
+                    .map(|(proof, public_inputs)| {
+                        self.prepare_encoded(
+                            Proof::split_encoding(proof).0,
+                            &evaluations(proof)?,
+                            public_inputs.as_ref(),
+                            version,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+                    // A malformed proof takes precedence over an invalid one.
+                    .map_err(|error| {
+                        let mut proofs = items.iter().map(|(proof, _)| *proof);
+                        proofs
+                            .find_map(|proof| evaluations(proof).err())
+                            .map_or(error, Error::from)
+                    })?;
+                Ok(self.combine_batch(&prepared, version))
+            },
+            &self.static_tables.blst,
+            &self.opening_key.blst_lines_x_h,
+            &self.opening_key.blst_lines_h,
+        )
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn prepare_encoded(
+        &self,
+        commitments: &EncodedCommitments,
+        evaluations: &ProofEvaluations,
+        public_inputs: &[BlsScalar],
+        version: PlonkVersion,
+    ) -> Result<PreparedVerification, Error> {
+        let mut transcript = self.transcript_for_version(version);
+        for pi in public_inputs {
+            transcript.append_scalar(b"pi", pi);
+        }
+        let bind_selectors = !matches!(version, PlonkVersion::V1);
+        prepare_verification(
+            commitments,
+            evaluations,
+            &mut transcript,
+            &self.domain,
+            &self.public_input_roots,
+            public_inputs,
+            bind_selectors,
+        )
+    }
+
+    fn check_public_input_lens<T, P>(
+        &self,
+        items: &[(T, P)],
+    ) -> Result<(), Error>
+    where
+        P: AsRef<[BlsScalar]>,
+    {
+        let expected = self.public_input_indexes.len();
+        match items
+            .iter()
+            .map(|(_, public_inputs)| public_inputs.as_ref().len())
+            .find(|provided| *provided != expected)
+        {
+            Some(provided) => {
+                Err(Error::InconsistentPublicInputsLen { expected, provided })
+            }
+            None => Ok(()),
         }
     }
 
@@ -1154,6 +1303,146 @@ mod tests {
         batch.push(&verifier, &p_plus, &pi).unwrap();
         batch.push(&verifier, &p_minus, &pi).unwrap();
         assert_eq!(batch.verify(), Err(Error::ProofVerificationError));
+    }
+
+    /// Checks that a batch of encoded proofs has the `expected` result, also
+    /// when it is decoded first.
+    fn assert_encoded_batch(
+        verifier: &Verifier,
+        batch: &[([u8; Proof::SIZE], Vec<BlsScalar>)],
+        version: PlonkVersion,
+        expected: Result<(), Error>,
+        case: &str,
+    ) {
+        let case = format!("{case}, {version:?}, {} proofs", batch.len());
+        let items: Vec<_> = batch
+            .iter()
+            .map(|(proof, inputs)| (proof, inputs))
+            .collect();
+        assert_eq!(
+            verifier.verify_batch_from_bytes_with_version(&items, version),
+            expected,
+            "{case}"
+        );
+        #[cfg(feature = "gpu-cuda")]
+        if crate::gpu_cuda::is_gpu_available() {
+            assert_eq!(
+                verifier.verify_encoded_on_gpu(&items, version),
+                Some(expected.clone()),
+                "{case}, on the GPU"
+            );
+        }
+
+        let encoded: Vec<_> = batch.iter().map(|(proof, _)| *proof).collect();
+        let separate = Proof::from_bytes_batch(&encoded)
+            .map_err(Error::from)
+            .and_then(|proofs| {
+                let items: Vec<_> = proofs
+                    .iter()
+                    .zip(batch)
+                    .map(|(proof, (_, inputs))| (proof, inputs))
+                    .collect();
+                verifier.verify_batch_with_version(&items, version)
+            });
+        assert_eq!(separate, expected, "{case}, decoded first");
+    }
+
+    #[test]
+    fn encoded_batch_has_the_result_of_the_decoded_one() {
+        const COMMITMENTS: usize = DYNAMIC_POINT_COUNT * Commitment::SIZE;
+
+        let mut rng = StdRng::seed_from_u64(0xe2c0);
+        let pp = PublicParameters::setup(1 << 5, &mut rng).expect("setup");
+        let (prover, verifier) =
+            Compiler::compile::<PublicInputCircuit>(&pp, b"encoded")
+                .expect("compile");
+        let invalid = || Err(Error::ProofVerificationError);
+        let malformed =
+            || Err(Error::BytesError(dusk_bytes::Error::InvalidData));
+
+        for len in [1, 3, 96] {
+            let valid: Vec<_> = (0..len)
+                .map(|_| {
+                    let (proof, inputs) = prover
+                        .prove(&mut rng, &PublicInputCircuit)
+                        .expect("prove");
+                    (proof.to_bytes(), inputs)
+                })
+                .collect();
+            let v3 = PlonkVersion::V3;
+            assert_encoded_batch(&verifier, &valid, v3, Ok(()), "valid");
+            for version in [PlonkVersion::V1, PlonkVersion::V2] {
+                assert_encoded_batch(
+                    &verifier,
+                    &valid,
+                    version,
+                    invalid(),
+                    "valid for another version",
+                );
+            }
+
+            let check = |case: &str, expected, change: &dyn Fn(&mut _)| {
+                let mut batch = valid.clone();
+                change(&mut batch);
+                assert_encoded_batch(&verifier, &batch, v3, expected, case);
+            };
+            type Batch = Vec<([u8; Proof::SIZE], Vec<BlsScalar>)>;
+            let last = len - 1;
+            for i in 0..DYNAMIC_POINT_COUNT {
+                let start = i * Commitment::SIZE;
+                let field = start..start + Commitment::SIZE;
+                check("negated", invalid(), &|batch: &mut Batch| {
+                    batch[last].0[start] ^= 0x20;
+                });
+                check("identity", invalid(), &|batch: &mut Batch| {
+                    batch[last].0[field.clone()].fill(0);
+                    batch[last].0[start] = 0xc0;
+                });
+                check("not reduced", malformed(), &|batch: &mut Batch| {
+                    batch[last].0[field.clone()].fill(0xff);
+                    batch[last].0[start] = 0x9f;
+                });
+            }
+            for start in (COMMITMENTS..Proof::SIZE).step_by(BlsScalar::SIZE) {
+                let field = start..start + BlsScalar::SIZE;
+                check("another evaluation", invalid(), &|batch: &mut Batch| {
+                    batch[last].0[start] ^= 1;
+                });
+                check("not reduced", malformed(), &|batch: &mut Batch| {
+                    batch[last].0[field.clone()].fill(0xff);
+                });
+            }
+            for i in 0..2 {
+                check("another input", invalid(), &|batch: &mut Batch| {
+                    batch[last].1[i] += BlsScalar::one();
+                });
+            }
+            check(
+                "invalid and malformed",
+                malformed(),
+                &|batch: &mut Batch| {
+                    batch[0].0[COMMITMENTS] ^= 1;
+                    batch[last].0[..Commitment::SIZE].fill(0xff);
+                },
+            );
+
+            let mut batch = valid.clone();
+            batch[last].0.fill(0xff);
+            batch[last].1.pop();
+            let items: Vec<_> = batch
+                .iter()
+                .map(|(proof, inputs)| (proof, inputs))
+                .collect();
+            assert_eq!(
+                verifier.verify_batch_from_bytes(&items),
+                Err(Error::InconsistentPublicInputsLen {
+                    expected: 2,
+                    provided: 1
+                })
+            );
+        }
+        let empty: [(&[u8; Proof::SIZE], Vec<BlsScalar>); 0] = [];
+        assert_eq!(verifier.verify_batch_from_bytes(&empty), Ok(()));
     }
 
     #[test]

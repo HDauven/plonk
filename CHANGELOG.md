@@ -10,7 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add the `blst-backend` feature, which runs G1, G2 and pairing arithmetic on `blst`
+- Add the opt-in `gpu-cuda` feature, which proves and batch-verifies on an NVIDIA GPU through the installed driver (`libcuda.so.1`) and falls back to the CPU when it finds no usable GPU
+- Add `Proof::from_bytes_batch`, which decodes many proofs with the checks of `Proof::from_bytes`
 - Add `Verifier::verify_batch` and `Verifier::verify_batch_with_version`
+- Add `Verifier::verify_batch_from_bytes` and `Verifier::verify_batch_from_bytes_with_version`, which verify encoded proofs
 - Add `BatchVerifier`, which verifies proofs of different circuits together
 - Add `Error::IncompatibleOpeningKey`
 

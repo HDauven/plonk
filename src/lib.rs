@@ -86,6 +86,8 @@ if #[cfg(feature = "alloc")] {
 pub(crate) mod blst_backend;
 #[cfg(feature = "debug")]
 pub(crate) mod debugger;
+#[cfg(feature = "gpu-cuda")]
+pub(crate) mod gpu_cuda;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod simd;
 

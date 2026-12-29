@@ -188,8 +188,17 @@ fn main() {
         let (proof, public_inputs) = &prove(1)[0];
         bench_single(&verifier, proof, public_inputs);
     }
-    if run("batch") {
-        bench_batch(&verifier, &prove(4096));
+    if run("batch") || run("decode") || run("wire") {
+        let proofs = prove(64);
+        if run("batch") {
+            bench_batch(&verifier, &proofs);
+        }
+        if run("decode") {
+            bench_decode(&proofs);
+        }
+        if run("wire") {
+            bench_wire(&verifier, &proofs);
+        }
     }
 }
 
@@ -244,12 +253,80 @@ fn bench_batch(verifier: &Verifier, proofs: &[(Proof, Vec<BlsScalar>)]) {
         );
     };
     for len in [16, 32, 64, 256, 1024, 4096] {
-        let items: Vec<(&Proof, &[BlsScalar])> = proofs[..len]
-            .iter()
-            .map(|(proof, public_inputs)| (proof, public_inputs.as_slice()))
+        let items: Vec<(&Proof, &[BlsScalar])> = (0..len)
+            .map(|i| {
+                let (proof, public_inputs) = &proofs[i % proofs.len()];
+                (proof, public_inputs.as_slice())
+            })
             .collect();
         time("Verify batch (32 PI)   ", len, &|| {
             verifier.verify_batch(black_box(&items)).unwrap();
         });
+    }
+}
+
+fn bench_decode(proofs: &[(Proof, Vec<BlsScalar>)]) {
+    for len in [64usize, 256, 1024, 4096] {
+        let batch_bytes: Vec<[u8; Proof::SIZE]> = (0..len)
+            .map(|i| proofs[i % proofs.len()].0.to_bytes())
+            .collect();
+        let _ = Proof::from_bytes_batch(&batch_bytes).unwrap();
+        let repeat = if len <= 256 { 5 } else { 3 };
+        let samples = (0..7)
+            .map(|_| {
+                let t0 = Instant::now();
+                for _ in 0..repeat {
+                    black_box(
+                        Proof::from_bytes_batch(black_box(&batch_bytes))
+                            .unwrap(),
+                    );
+                }
+                t0.elapsed().as_secs_f64() * 1e3 / repeat as f64
+            })
+            .collect();
+        let med = median(samples);
+        println!(
+            "from_bytes_batch {len:4}:        median = {med:8.2} ms  ({:6.1} us/proof)",
+            med * 1e3 / len as f64
+        );
+    }
+}
+
+fn bench_wire(verifier: &Verifier, proofs: &[(Proof, Vec<BlsScalar>)]) {
+    for len in [256usize, 1024, 4096] {
+        let batch_bytes: Vec<[u8; Proof::SIZE]> = (0..len)
+            .map(|i| proofs[i % proofs.len()].0.to_bytes())
+            .collect();
+        let public_inputs = |i: usize| proofs[i % proofs.len()].1.as_slice();
+
+        let mut separate = Vec::new();
+        let mut fused = Vec::new();
+        for _ in 0..16 {
+            let t0 = Instant::now();
+            let decoded =
+                Proof::from_bytes_batch(black_box(&batch_bytes)).unwrap();
+            let items: Vec<(&Proof, &[BlsScalar])> = decoded
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p, public_inputs(i)))
+                .collect();
+            verifier.verify_batch(&items).unwrap();
+            separate.push(t0.elapsed().as_secs_f64() * 1e3);
+
+            let t0 = Instant::now();
+            let items: Vec<(&[u8; Proof::SIZE], &[BlsScalar])> = batch_bytes
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b, public_inputs(i)))
+                .collect();
+            verifier.verify_batch_from_bytes(&items).unwrap();
+            fused.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let sep_med = median(separate[1..].to_vec());
+        let fused_med = median(fused[1..].to_vec());
+        println!(
+            "Wire->verified {len:4} (32 PI):  fused = {fused_med:7.2} ms ({:5.1} us/proof) | separate = {sep_med:7.2} ms",
+            fused_med * 1e3 / len as f64
+        );
     }
 }

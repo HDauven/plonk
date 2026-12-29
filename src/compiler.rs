@@ -17,6 +17,8 @@ mod prover;
 mod verifier;
 
 pub use prover::Prover;
+#[cfg(feature = "gpu-cuda")]
+pub(crate) use verifier::BatchScalars;
 pub use verifier::{BatchVerifier, Verifier};
 
 /// Version selector for proving and verification behavior.

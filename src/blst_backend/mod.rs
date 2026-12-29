@@ -41,8 +41,12 @@ use dusk_bls12_381::{BlsScalar, G1Affine, G2Affine};
 pub(crate) use msm_small::Comb;
 #[cfg(test)]
 pub(crate) use msm_small::verifier_msm;
+#[cfg(feature = "gpu-cuda")]
+pub(crate) use msm_table::{X_SQ as GLV_X_SQ, glv_beta};
 use rayon::prelude::*;
 pub(crate) use verify::verify_blst;
+#[cfg(feature = "gpu-cuda")]
+pub(crate) use verify::verify_encoded_batch_on_gpu;
 
 // BLS12-381 scalars satisfy `s < r < 2^255`, so bit 255 is always 0.
 // Passing 256 bits guarantees zero terminal Booth carry for every Pippenger

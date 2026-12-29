@@ -49,7 +49,7 @@ const IMPORT_LEN: usize = 512;
 /// Digits a bucket task aims for.
 const TASK_DIGITS: usize = 12 * 1024;
 
-pub(super) const X_SQ: u128 = 0xac45_a401_0001_a402_0000_0001_0000_0000;
+pub(crate) const X_SQ: u128 = 0xac45_a401_0001_a402_0000_0001_0000_0000;
 /// `floor(2^255 / x^2)`.
 const X_SQ_INV: u128 = 0xbe35_f678_f00f_d56e_b1fb_7291_7b67_f717;
 
@@ -582,7 +582,7 @@ impl Kernel for ReduceOrdinates<'_> {
 /// form) such that `phi(x, y) = (beta * x, y) = [-x^2]P` on G1. Derived and
 /// self-verified once against `G1::generator()` and `2 * G1::generator()` at
 /// initialization time.
-pub(super) fn glv_beta() -> &'static blst_fp {
+pub(crate) fn glv_beta() -> &'static blst_fp {
     static BETA: std::sync::OnceLock<blst_fp> = std::sync::OnceLock::new();
     BETA.get_or_init(|| {
         let x_sq_le = X_SQ.to_le_bytes();
