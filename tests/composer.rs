@@ -280,3 +280,90 @@ fn deterministic_v3_proof_matches_master_digest() {
     let digest = blake2b_simd::blake2b(&proof.to_bytes());
     assert_eq!(digest.as_array(), &expected);
 }
+
+/// Every backend must reproduce the proofs of `master` with circuits that use
+/// all gates and are large enough to run in parallel.
+#[test]
+fn deterministic_v3_proofs_of_large_mixed_circuits_match_master_digests() {
+    struct MixedCircuit {
+        rounds: u64,
+        log2_size: u32,
+    }
+
+    impl Circuit for MixedCircuit {
+        fn circuit(&self, composer: &mut Composer) -> Result<(), Error> {
+            for round in 1..=self.rounds {
+                let a_value = BlsScalar::from(round * 0x9e37 + 1);
+                let b_value = BlsScalar::from(round * round + 3);
+                let a = composer.append_witness(a_value);
+                let b = composer.append_witness(b_value);
+                let product =
+                    composer.gate_mul(Constraint::new().mult(1).a(a).b(b));
+                composer.assert_equal_constant(
+                    product,
+                    0,
+                    Some(a_value * b_value),
+                );
+                composer.component_range_bits::<32>(a);
+                composer.append_logic_and::<32>(a, b);
+                composer.append_logic_xor::<32>(a, b);
+
+                let key = JubJubScalar::from(round * 0x1234_5678_9abc + 7);
+                let key = composer.append_witness(key);
+                let point = composer.component_mul_generator(
+                    key,
+                    dusk_jubjub::GENERATOR_EXTENDED,
+                )?;
+                composer.component_add_point(point, point);
+                composer.append_public(a_value);
+            }
+            assert_eq!(
+                composer.constraints().next_power_of_two(),
+                1 << self.log2_size
+            );
+            Ok(())
+        }
+    }
+
+    let mut setup_rng = StdRng::seed_from_u64(0x9235_e702);
+    let pp = PublicParameters::setup(1 << 16, &mut setup_rng)
+        .expect("public parameters should build");
+
+    // Generated with `master` (`750d38d`).
+    for (rounds, log2_size, expected) in [
+        (
+            5,
+            12,
+            "7bd438e229d9b30fb203a30a9c33da3e4994a128343a06fc3401ce0cb23014f4\
+             3e92fb4397e8095ec0352d2a3f78d5473c753c74fc5797da76307f8e431af43f",
+        ),
+        (
+            18,
+            14,
+            "93e9b051888f262ee2046e0e71d5bdae9753b6740ebeb11da53c70d075435222\
+             3063d2d12a45cf4dec2d5e9c1ef752fa0750f406c2efd1ba0bb335b8aa530fd2",
+        ),
+        (
+            60,
+            16,
+            "3bf99a69bed87173c10e689de9a4ee4976f798475a70514abc751ac226beb425\
+             a4d674f8724ac58a7a0bb23da5e4176effc54f24703c6ac33395b0376534b613",
+        ),
+    ] {
+        let circuit = MixedCircuit { rounds, log2_size };
+        let (prover, verifier) = Compiler::compile_with_circuit(
+            &pp,
+            b"proof-compatibility",
+            &circuit,
+        )
+        .expect("circuit should compile");
+        let mut proving_rng = StdRng::seed_from_u64(0x9235_e703);
+        let (proof, inputs) = prover
+            .prove(&mut proving_rng, &circuit)
+            .expect("V3 proof should build");
+        verifier.verify(&proof, &inputs).unwrap();
+
+        let digest = blake2b_simd::blake2b(&proof.to_bytes()).to_hex();
+        assert_eq!(digest.as_str(), expected);
+    }
+}
