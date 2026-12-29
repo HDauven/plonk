@@ -1,4 +1,8 @@
 // Stage-by-stage performance profiler for fast-plonk proving and verification.
+//
+// Arguments select sections: `12` to `16` to prove circuits of that many
+// gates, as a power of two, `single` to decode and verify one proof, and
+// `batch` to verify many at once. All of them run without arguments.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -132,106 +136,120 @@ fn bench_prove<const DEGREE: usize>(pp: &PublicParameters, iters: usize) {
 }
 
 fn main() {
+    let sections: Vec<String> = std::env::args().skip(1).collect();
+    let run = |name: &str| {
+        sections.is_empty() || sections.iter().any(|section| section == name)
+    };
     println!(
         "Threads: {} (RAYON_NUM_THREADS={:?})",
         rayon::current_num_threads(),
         std::env::var("RAYON_NUM_THREADS").ok()
     );
 
-    match std::env::args().nth(1).as_deref() {
-        Some("prove") => bench_provers(),
-        Some("verify") => bench_verifier(),
-        _ => {
-            bench_provers();
-            bench_verifier();
+    if let Some(max) = (12..=16).rev().find(|pow| run(&pow.to_string())) {
+        let mut rng = StdRng::seed_from_u64(42);
+        let pp =
+            PublicParameters::setup(1 << max, &mut rng).expect("setup failed");
+        if run("12") {
+            bench_prove::<{ 1 << 12 }>(&pp, 31);
+        }
+        if run("13") {
+            bench_prove::<{ 1 << 13 }>(&pp, 31);
+        }
+        if run("14") {
+            bench_prove::<{ 1 << 14 }>(&pp, 21);
+        }
+        if run("15") {
+            bench_prove::<{ 1 << 15 }>(&pp, 15);
+        }
+        if run("16") {
+            bench_prove::<{ 1 << 16 }>(&pp, 15);
         }
     }
-}
 
-fn bench_provers() {
-    let pp = PublicParameters::setup(1 << 16, &mut StdRng::seed_from_u64(42))
-        .expect("setup failed");
-
-    bench_prove::<{ 1 << 12 }>(&pp, 31);
-    bench_prove::<{ 1 << 13 }>(&pp, 31);
-    bench_prove::<{ 1 << 14 }>(&pp, 21);
-    bench_prove::<{ 1 << 15 }>(&pp, 15);
-    bench_prove::<{ 1 << 16 }>(&pp, 15);
-}
-
-fn bench_verifier() {
     // Verification benchmarks (32 public inputs, matching
     // benches/verification.rs)
-    let pp_v = PublicParameters::setup(1 << 6, &mut StdRng::seed_from_u64(99))
+    let pp = PublicParameters::setup(1 << 6, &mut StdRng::seed_from_u64(99))
         .expect("setup failed");
-    let (prover_v, verifier_v) =
-        Compiler::compile::<VerificationCircuit>(&pp_v, b"dusk-network")
+    let (prover, verifier) =
+        Compiler::compile::<VerificationCircuit>(&pp, b"dusk-network")
             .expect("compile failed");
     let mut rng = StdRng::seed_from_u64(777);
-    let pairs: Vec<(Proof, Vec<BlsScalar>)> = (0..1024)
-        .map(|_| {
-            prover_v
-                .prove(&mut rng, &VerificationCircuit)
-                .expect("prove failed")
-        })
-        .collect();
-    let proof_bytes = pairs[0].0.to_bytes();
-
-    // Warmup
-    for _ in 0..10 {
-        verifier_v.verify(&pairs[0].0, &pairs[0].1).unwrap();
-        let _ = Proof::from_bytes(&proof_bytes).unwrap();
+    let mut prove = |count: usize| -> Vec<(Proof, Vec<BlsScalar>)> {
+        (0..count)
+            .map(|_| {
+                prover
+                    .prove(&mut rng, &VerificationCircuit)
+                    .expect("prove failed")
+            })
+            .collect()
+    };
+    if run("single") {
+        let (proof, public_inputs) = &prove(1)[0];
+        bench_single(&verifier, proof, public_inputs);
     }
+    if run("batch") {
+        bench_batch(&verifier, &prove(4096));
+    }
+}
 
-    let mut deser_samples = Vec::new();
-    for _ in 0..9 {
-        let t0 = Instant::now();
-        for _ in 0..50 {
-            let p = Proof::from_bytes(black_box(&proof_bytes)).unwrap();
-            black_box(p);
+fn bench_single(
+    verifier: &Verifier,
+    proof: &Proof,
+    public_inputs: &[BlsScalar],
+) {
+    let bytes = proof.to_bytes();
+    let time = |name: &str, f: &dyn Fn()| {
+        for _ in 0..100 {
+            f();
         }
-        deser_samples.push(t0.elapsed().as_secs_f64() * 1e6 / 50.0);
-    }
-    println!(
-        "Proof::from_bytes:            median = {:8.1} us",
-        median(deser_samples)
-    );
-
-    let mut ver_samples = Vec::new();
-    for _ in 0..9 {
-        let t0 = Instant::now();
-        for _ in 0..50 {
-            verifier_v
-                .verify(black_box(&pairs[0].0), black_box(&pairs[0].1))
-                .unwrap();
-        }
-        ver_samples.push(t0.elapsed().as_secs_f64() * 1e6 / 50.0);
-    }
-    println!(
-        "Verify single (32 PI):        median = {:8.1} us",
-        median(ver_samples)
-    );
-
-    for k in [16usize, 32, 64, 256, 1024] {
-        let items: Vec<(&Proof, &[BlsScalar])> = pairs[..k]
-            .iter()
-            .map(|(p, pi)| (p, pi.as_slice()))
+        let samples = (0..15)
+            .map(|_| {
+                let t0 = Instant::now();
+                for _ in 0..50 {
+                    f();
+                }
+                t0.elapsed().as_secs_f64() * 1e6 / 50.0
+            })
             .collect();
-        verifier_v.verify_batch(&items).unwrap();
+        println!("{name}: median = {:8.1} us", median(samples));
+    };
+    time("Proof::from_bytes           ", &|| {
+        black_box(Proof::from_bytes(black_box(&bytes)).unwrap());
+    });
+    time("Verify single (32 PI)       ", &|| {
+        verifier
+            .verify(black_box(proof), black_box(public_inputs))
+            .unwrap();
+    });
+}
 
-        let mut samples = Vec::new();
-        for _ in 0..9 {
-            let t0 = Instant::now();
-            for _ in 0..5 {
-                verifier_v.verify_batch(black_box(&items)).unwrap();
-            }
-            samples.push(t0.elapsed().as_secs_f64() * 1e3 / 5.0);
-        }
-        let med = median(samples);
+fn bench_batch(verifier: &Verifier, proofs: &[(Proof, Vec<BlsScalar>)]) {
+    let time = |name: &str, len: usize, f: &dyn Fn()| {
+        f();
+        let repeat = (512 / len).max(1);
+        let samples = (0..11)
+            .map(|_| {
+                let t0 = Instant::now();
+                for _ in 0..repeat {
+                    f();
+                }
+                t0.elapsed().as_secs_f64() * 1e3 / repeat as f64
+            })
+            .collect();
+        let median = median(samples);
         println!(
-            "Verify batch {k:4} (32 PI):      median = {:8.2} ms  ({:6.1} us/proof)",
-            med,
-            med * 1e3 / k as f64
+            "{name} {len:4}: median = {median:8.2} ms  ({:6.1} us/proof)",
+            median * 1e3 / len as f64
         );
+    };
+    for len in [16, 32, 64, 256, 1024, 4096] {
+        let items: Vec<(&Proof, &[BlsScalar])> = proofs[..len]
+            .iter()
+            .map(|(proof, public_inputs)| (proof, public_inputs.as_slice()))
+            .collect();
+        time("Verify batch (32 PI)   ", len, &|| {
+            verifier.verify_batch(black_box(&items)).unwrap();
+        });
     }
 }
