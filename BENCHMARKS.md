@@ -1,114 +1,127 @@
-# `fast-plonk` Benchmarks & Architecture Notes
+# `fast-plonk` benchmarks
 
-All measurements below compare upstream `dusk-network/plonk` `master` (`750d38d`) against `fast-plonk` (`HDauven/plonk`, branch `fast-plonk`) on identical Dusk PLONK V3 circuits and bit-for-bit identical proofs.
+These tables compare three versions, which make bit-for-bit identical PLONK V3
+proofs of the same circuits:
 
-## Test Environment
+- `master`: upstream [`dusk-network/plonk`](https://github.com/dusk-network/plonk) at `750d38d`
+- `08c38d2`: the previous state of this branch, with batched-affine Pippenger MSMs on `blst`
+- `fast-plonk`: this branch at `613650b`
 
-- **CPU**: Intel Core Ultra 9 275HX (22 cores: 8 P-cores + 14 E-cores, x86_64 with ADX + BMI2)
-- **Profile**: `--profile bench` (`opt-level = 3`, `lto = true`, `codegen-units = 1`, `debug = false`)
-- **Circuit**: `BenchmarkCircuit` (JubJub scalar multiplication + arithmetic/range/logic gates, 32 public inputs, sizes `2^12` through `2^16`)
-- **Command**:
-  ```bash
-  cargo run --profile bench --example profile_plonk
-  # With per-stage prover breakdown:
-  PLONK_STAGE_PROFILE=1 cargo run --profile bench --example profile_plonk
-  ```
+## Setup
 
----
-
-## 1. End-to-End Proving Latency
-
-| Circuit Size | Gates | `master` (`750d38d`) | Phase 1 (`blst` XYZZ) | Phase 2 (`fast-plonk`, Batched-Affine) | Speedup vs `master` |
-|---|---:|---:|---:|---:|---:|
-| `2^12` | 4,096 | `161.53 ms` | `50.58 ms` | **`44.36 ms`** *(min `41.24 ms`)* | **3.64×** *(3.92× min)* |
-| `2^13` | 8,192 | `326.13 ms` | `76.31 ms` | **`72.90 ms`** *(min `67.66 ms`)* | **4.47×** *(4.82× min)* |
-| `2^14` | 16,384 | `647.60 ms` | `144.16 ms` | **`120.12 ms`** *(min `119.22 ms`)* | **5.39×** *(5.43× min)* |
-| `2^15` | 32,768 | `1,074.70 ms` | `253.42 ms` | **`231.37 ms`** *(min `218.48 ms`)* | **4.64×** *(4.92× min)* |
-| `2^16` | 65,536 | `2,073.60 ms` | `476.86 ms` | **`440.97 ms`** *(min `418.90 ms`)* | **4.70×** *(4.95× min)* |
-
-### Stage-by-Stage Prover Breakdown at `2^16` (65,536 gates)
-
-Captured via `PLONK_STAGE_PROFILE=1` (typical clean run ~`432 ms`):
-
-| Stage | Time | Share | Primary Acceleration |
-|---|---:|---:|---|
-| `composer` | `12.3 ms` | 2.9% | Batched JubJub inversions (`504→1`, `256→1`), cached generator multiples, zero/unit selector fast paths |
-| `wire_ifft` | `11.3 ms` | 2.6% | Radix-4 DIT IFFT with block parallelism |
-| `wire_msm` | `19.7 ms` | 4.6% | Precomputed Lagrange SRS (`g1_ifft_blst`), zero skipping, `±1..=±15` direct folding, 16/64-bit buckets, skewed-bucket Jacobian overflow |
-| `perm + z_ifft` | `13.9 ms` | 3.2% | Parallel prefix-product permutation vector + `blst_fr_eucl_inverse` batch inversion |
-| `z_msm` | `39.5 ms` | 9.2% | Batched-Affine Pippenger (`w = 13`) |
-| `quot` (8-coset) | `121.2 ms` | 28.1% | Fused 8-coset `FastFr` engine (`x86_64` `mulx`/`adcx`/`adox` assembly) |
-| `quot_msm` (4×) | `126.7 ms` | 29.3% | Batched-Affine Pippenger (`w = 13`, 4 polynomials tiled flat across Rayon) |
-| `r4 + r5` (2× MSM + lin) | `84.4 ms` | 19.5% | Fused linearization + Horner evaluation + Batched-Affine Pippenger |
-| **Total** | **`~432 ms`** | **100%** | **4.8× vs `master` (`2,074 ms`)** |
-
----
-
-## 2. Standalone MSM: `blst` XYZZ vs Batched-Affine Pippenger
-
-Measured head-to-head on random BLS12-381 G1 points and 255-bit scalars (`1×` single polynomial and `4×` batched polynomials, matching `z_poly` and `t_0..t_3` commitments):
-
-| Size | 1× `blst` XYZZ | 1× Batched-Affine | 1× Speedup | 4× `blst` XYZZ | 4× Batched-Affine | 4× Speedup |
-|---|---:|---:|---:|---:|---:|---:|
-| `2^12` | `7.03 ms` | **`6.58 ms`** | **1.07×** | `21.45 ms` | **`16.83 ms`** (`w=10`) | **1.27×** |
-| `2^13` | `9.56 ms` | **`9.10 ms`** | **1.05×** | `33.47 ms` | **`33.11 ms`** (`w=11`) | **1.01×** |
-| `2^14` | `16.91 ms` | **`15.11 ms`** | **1.12×** | `56.64 ms` | **`50.21 ms`** (`w=12`) | **1.13×** |
-| `2^15` | `29.54 ms` | **`24.19 ms`** | **1.22×** | `98.10 ms` | **`87.47 ms`** (`w=12`) | **1.12×** |
-| `2^16` | `57.04 ms` | **`46.19 ms`** | **1.23×** | `207.95 ms` | **`142.06 ms`** (`w=13`) | **1.46×** |
-
-### Why Batched-Affine Beats `blst` XYZZ Here
-1. **Lower field-op cost per bucket add**: Montgomery batching (`1` `blst_fp_eucl_inverse` amortized across up to `256` distinct buckets) costs `~5.4M + 1S` per addition vs `blst`'s XYZZ mixed addition (`7M + 2S`).
-2. **Half the bucket footprint**: Affine buckets occupy `96 B` vs `192 B` for XYZZ, allowing `w = 13` (`4,096` buckets = `384 KiB`) to remain L2-resident across P- and E-cores.
-3. **Edge-case guards**:
-   - Narrow top partial windows (`eff_bits < 10`, e.g., `256 % 12 = 4`) collapse batch sizes and stall on serial inversions, so they are automatically dispatched to `blst_p1s_tile_pippenger`.
-   - Repeated/skewed witness scalars (common in Lagrange wire commitments) spill into a zero-inversion Jacobian overflow accumulator whenever the deferred queue narrows below `32` distinct buckets.
-
----
-
-## 3. Verification & Proof Deserialization
-
-Verification cost is $O(1)$ in circuit size (measured with 32 public inputs):
-
-| Operation | `master` | Phase 1 (`blst` `wbits`) | Phase 2 (Comb + GLV + Pipelined) | Speedup vs `master` |
-|---|---:|---:|---:|---:|
-| **`Proof::from_bytes`** | `~870 µs` | `224.0 µs` | **`207.7 µs`** *(min `196.5 µs`)* | **4.2×** |
-| **Verify single (32 PI)** | `~2,550 µs` | `887.5 µs` idle / `1,016 µs` loaded | **`942.3 µs`** *(~800 µs idle)* | **2.7× – 3.2×** |
-| **Verify batch 16 (32 PI)** | `~40.8 ms` *(16×)* | `2.52 ms` (`157.5 µs/p`) | **`2.34 ms`** (**`146.2 µs/p`**) | **17.4×** |
-| **Verify batch 32 (32 PI)** | `~81.6 ms` *(32×)* | `3.54 ms` (`110.6 µs/p`) | **`2.86 ms`** (**`89.3 µs/p`**) | **28.6×** |
-| **Verify batch 64 (32 PI)** | `~163.2 ms` *(64×)* | `4.66 ms` (`72.8 µs/p`) | **`4.01 ms`** (**`62.6 µs/p`**) | **40.7×** |
-
-### Single-Verify Component Breakdown (`blst` backend)
-
-| Component | Phase 1 | Phase 2 | Notes |
-|---|---:|---:|---|
-| Static 16-pt MSM | `265–321 µs` (`blst_p1s_mult_wbits`) | **`~218 µs`** (serial) | 4-tooth × 2-group × 8-pt variable-time Comb (`192 KiB`), no constant-time linear table scans |
-| Dynamic 11-pt + `left` MSM | `~260–420 µs` | **`~349 µs`** (2-way par with static) | 128-bit GLV Straus (`w = 5`), zero constant-time `wbits` fallback |
-| 2-pair Pairing (`ml1 + ml2 + finalverify`) | `~470–555 µs` | **`~355 µs` exposed** | `ml1(w_z + u·w_zw, x·H)` (~115 µs) is pipelined concurrently with the right MSM; serial `ml2 + finalverify` avoids sub-ms Rayon wakeup jitter |
-
----
-
-## 4. Feature & Compatibility Matrix
-
-Every commit on `fast-plonk` is verified across all supported feature configurations:
+- **CPU**: Intel Core Ultra 9 275HX, with AVX-IFMA. All runs use 20 threads on 20 cores
+  of an otherwise idle machine, under WSL2.
+- **Build**: `--profile bench` for generic `x86_64`. The code selects vector instructions at
+  run time.
+- **Values**: medians. All versions were measured in one session with the same profiler.
+- **Circuits**: [`examples/profile_plonk.rs`](examples/profile_plonk.rs) proves circuits
+  that use every gadget, and verifies proofs with 32 public inputs.
 
 ```bash
-# Default (std + blst-backend) + all optional features
-cargo clippy --all-features --features rkyv/size_32 --all-targets -- -D warnings
-cargo test --release
-cargo test --release --all-features
+# Everything, or only some sections
+cargo run --profile bench --example profile_plonk
+cargo run --profile bench --example profile_plonk -- 12 16 single batch
 
-# Pure-Rust multi-threaded fallback (no blst C/assembly)
-cargo clippy --no-default-features --features std,legacy-proving --lib --examples --benches -- -D warnings
-cargo test --release --no-default-features --features std --lib --test composer --test batch_verification
-
-# no_std + alloc and bare no_std
-cargo clippy --no-default-features --features alloc -- -D warnings
-cargo clippy --no-default-features -- -D warnings
-cargo test --release --no-default-features --features alloc --test composer --test batch_verification
-
-# Docs, benchmarks, and examples
-cargo rustdoc --lib -- --html-in-header katex-header.html -D warnings
-cargo rustdoc --lib -- --document-private-items -D warnings
-cargo bench --no-run
-cargo run --release --example circuit
+# With the stages of each proof
+PLONK_STAGE_PROFILE=1 cargo run --profile bench --example profile_plonk -- 16
 ```
+
+## Proving
+
+| Gates | `master` | `08c38d2` | `fast-plonk` | Fastest | First proof | vs `08c38d2` | vs `master` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `2^12` | 175.8 ms | 44.8 ms | **18.4 ms** | 16.9 ms | 50.0 ms | 2.4× | **9.6×** |
+| `2^13` | 312.7 ms | 72.8 ms | **25.9 ms** | 24.1 ms | 70.1 ms | 2.8× | **12.1×** |
+| `2^14` | 526.8 ms | 130.0 ms | **40.2 ms** | 38.9 ms | 135.0 ms | 3.2× | **13.1×** |
+| `2^15` | 958.1 ms | 224.5 ms | **75.8 ms** | 67.6 ms | 178.6 ms | 3.0× | **12.6×** |
+| `2^16` | 1,714.7 ms | 401.6 ms | **118.9 ms** | 116.4 ms | 332.3 ms | 3.4× | **14.4×** |
+
+A `Prover` builds its tables when it needs them. The first proof builds those of the
+quotient and of the powers of tau, and the 17th proof builds those of the Lagrange basis.
+The medians are over 15 to 31 proofs after the 20th. Those of the older versions, which
+build everything in the first proof, are over 7 proofs after the second.
+
+### Stages of a proof of `2^16` gates
+
+Medians of 8 proofs with `PLONK_STAGE_PROFILE=1`:
+
+| Stage | Time | Share | Work |
+|---|---:|---:|---|
+| `composer` | 4.8 ms | 4% | Compute witnesses and wires, without selectors |
+| `wire_ifft` | 3.4 ms | 3% | Interpolate the four wires |
+| `wire_msm` | 7.6 ms | 6% | Commit to the wires in the Lagrange basis |
+| `perm+z_ifft` | 2.8 ms | 2% | Compute and interpolate the permutation polynomial |
+| `z_msm` | 11.4 ms | 9% | Commit to it |
+| `quot` | 28.1 ms | 23% | Compute the quotient from `4n` points and a short residue |
+| `quot_msm` | 39.8 ms | 32% | Commit to the four parts of the quotient |
+| `r4+r5` | 26.7 ms | 21% | Evaluate, linearize and commit to the two opening polynomials |
+
+## Verification
+
+The time does not depend on the size of the circuit. `master` has no batch verification, so
+its batches are multiples of a single one.
+
+| Operation | `master` | `08c38d2` | `fast-plonk` | Per proof | vs `08c38d2` | vs `master` |
+|---|---:|---:|---:|---:|---:|---:|
+| `Proof::from_bytes` | 795 µs | 236 µs | **220 µs** | | 1.1× | **3.6×** |
+| `Verifier::verify` | 2,062 µs | 827 µs | **631 µs** | | 1.3× | **3.3×** |
+| `verify_batch`, 16 proofs | 33.0 ms | 1.81 ms | **1.35 ms** | 84.4 µs | 1.3× | **24×** |
+| `verify_batch`, 32 proofs | 66.0 ms | 2.42 ms | **1.91 ms** | 59.8 µs | 1.3× | **35×** |
+| `verify_batch`, 64 proofs | 132 ms | 3.32 ms | **2.31 ms** | 36.1 µs | 1.4× | **57×** |
+| `verify_batch`, 256 proofs | 528 ms | 8.79 ms | **4.18 ms** | 16.3 µs | 2.1× | **126×** |
+| `verify_batch`, 1024 proofs | 2,112 ms | 26.42 ms | **9.99 ms** | 9.8 µs | 2.6× | **211×** |
+| `verify_batch`, 4096 proofs | 8,446 ms | 98.75 ms | **28.23 ms** | 6.9 µs | 3.5× | **299×** |
+
+Proofs with many equal commitments are slower to reject, because additions of equal points
+do not vectorize. An MSM over copies of one point takes 2 to 6 times as long as one over
+distinct points.
+
+## AMD EPYC Genoa (AVX-512 IFMA)
+
+A shared cloud host with 8 virtual CPUs, so these values vary more:
+
+| Operation | `master` | `08c38d2` | `fast-plonk` | vs `08c38d2` | vs `master` |
+|---|---:|---:|---:|---:|---:|
+| Prove `2^12` gates | 322.6 ms | 70.7 ms | **22.1 ms** | 3.2× | **14.6×** |
+| Prove `2^14` gates | 1,030.4 ms | 233.0 ms | **59.7 ms** | 3.9× | **17.3×** |
+| Prove `2^16` gates | 3,428.8 ms | 772.6 ms | **199.1 ms** | 3.9× | **17.2×** |
+| `Verifier::verify`, one thread | | 1,531 µs | **1,112 µs** | 1.4× | |
+
+`verify_batch` takes 1.45 ms for 16 proofs, 5.95 ms for 256 and 42.89 ms for 4096. A single
+verification uses one thread here, because waking up a second virtual CPU can take longer
+than the verification.
+
+## How it works
+
+- **Vectors**: base-field and scalar-field arithmetic runs on 8 elements at once with
+  AVX-512 IFMA, and on 4 with AVX-IFMA. Without these, it uses ADX and BMI2 assembly on
+  `x86_64`, and `blst` or portable code elsewhere.
+- **Commitments**: a GLV Pippenger MSM over tables of multiples of the commit key. It sums
+  its buckets in affine coordinates, with one field inversion per 1024 additions. Wires
+  are committed to in the Lagrange basis, where most witnesses are small.
+- **Quotient**: computed from its values on four cosets, instead of on eight, and a residue
+  for the few coefficients above `4n`.
+- **Verification**: a table of subset sums (192 KiB per `Verifier`) covers the fixed points
+  of a circuit. The other points are summed up per bit position with affine additions. Up
+  to 512 points are split into groups of up to 48 for different threads, and more use
+  Pippenger buckets.
+- **Batches**: proofs are weighed with powers of one challenge, and share one MSM per side
+  and one pairing check.
+
+## Checks
+
+```bash
+make cq             # formatting and clippy
+make test           # default and all features
+make test-32        # 32-bit target
+make no-std         # thumbv6m, with and without alloc
+make doc doc-internal build-benches run-examples
+
+# Without C and assembly, and without std
+cargo test --release --no-default-features --features std --lib --test composer --test batch_verification
+cargo test --release --no-default-features --features alloc --test composer --test batch_verification
+```
+
+The tests `deterministic_v3_proof_matches_master_digest` and
+`deterministic_v3_proofs_of_large_mixed_circuits_match_master_digests` compare proofs with
+digests from `master`, the latter for circuits of `2^12`, `2^14` and `2^16` gates.

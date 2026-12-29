@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Use AVX-IFMA and AVX-512 IFMA in proving and verification on `x86_64` CPUs that support them
+- Commit through precomputed tables in `Prover::prove` with `blst-backend`, which the first and the 17th proof of a `Prover` build
+- Optimize `Verifier::verify`
 - Optimize circuit synthesis in `Prover::prove`
 - Enable `blst-backend` by default, which compiles C and assembly; build with `--no-default-features --features std` for a pure-Rust crate
 - Share the keys and tables of a `Prover` between its clones when `std` is enabled
