@@ -91,6 +91,52 @@ A shared cloud host with 8 virtual CPUs, so these values vary more:
 verification uses one thread here, because waking up a second virtual CPU can take longer
 than the verification.
 
+## CUDA GPU (`--features gpu-cuda`, RTX 5070 Ti)
+
+Measured in a separate exclusive session on an **NVIDIA GeForce RTX 5070 Ti Laptop GPU**
+(12 GB GDDR7, SM 12.0, driver `591.86`) paired with the 275HX (20 threads). GPU proving
+medians pool 3 processes (21 for batch verification).
+
+```bash
+cargo run --profile bench --features gpu-cuda --example profile_plonk -- 12 16 batch decode wire
+PLONK_GPU_PROFILE=1 cargo run --profile bench --features gpu-cuda --example profile_plonk -- 16
+```
+
+### GPU Proving
+
+| Gates | Upstream `master` (`750d38d`) | CUDA GPU (min) | vs `master` |
+|---|---:|---:|---:|
+| `2^12` | 161.53 ms | **5.91 ms** (5.19) | **27.3×** |
+| `2^13` | 326.13 ms | **7.69 ms** (7.22) | **42.4×** |
+| `2^14` | 647.60 ms | **11.16 ms** (9.53) | **58.0×** |
+| `2^15` | 1,074.70 ms | **15.05 ms** (14.43) | **71.4×** |
+| `2^16` | 2,073.60 ms | **25.87 ms** (24.93) | **80.2×** |
+
+At `2^16` gates (`PLONK_STAGE_PROFILE=1`, separate run totaling 26.1 ms): `composer` 4.3 ms
+(CPU), `gpu_wires` 5.9 ms, `gpu_perm` 2.5 ms, `gpu_quot` 9.2 ms, `gpu_evals` + `gpu_open`
+4.0 ms. Pure CUDA-event kernel time (`PLONK_GPU_PROFILE=1`) totals **4.72 ms** at `2^12` and
+**19.17 ms** at `2^16` (MSMs 12.82 ms, quotient eval 2.56 ms, NTTs 2.13 ms, openings/evals
+0.88 ms, permutation 0.55 ms, wire/blinding/split 0.23 ms). Cold setup for the first proof of
+a `Prover` adds 21 ms of GPU time plus uploads.
+
+### GPU Batch Decoding and Verification (32 PI)
+
+| Operation | Proofs | Upstream estimate* | CUDA GPU (µs/proof) | vs `master` |
+|---|---:|---:|---:|---:|
+| `Proof::from_bytes_batch` | 256 | 222.7 ms | **2.79 ms** (10.9) | **80×** |
+| | 1,024 | 890.9 ms | **3.33 ms** (3.3) | **268×** |
+| | 4,096 | 3,563.5 ms | **7.63 ms** (1.9) | **467×** |
+| `Verifier::verify_batch` | 256 | 652.8 ms | **3.41 ms** (13.3) | **191×** |
+| | 1,024 | 2,611.2 ms | **6.49 ms** (6.3) | **402×** |
+| | 4,096 | 10,444.8 ms | **15.45 ms** (3.8) | **676×** |
+| `Verifier::verify_batch_from_bytes` | 256 | 875.5 ms | **3.27 ms** (12.8) | **268×** |
+| | 1,024 | 3,502 ms | **4.96 ms** (4.8) | **706×** |
+| | 4,096 | 14,008 ms | **14.15 ms** (3.5) | **990×** |
+
+\* Upstream estimates scale single-proof decoding (~870 µs) and verification (~2,550 µs)
+linearly. Calling `from_bytes_batch` followed by `verify_batch` separately on the GPU takes
+5.57 ms, 7.95 ms, and 23.44 ms, so the fused VRAM path saves 9.29 ms at 4,096 proofs.
+
 ## How it works
 
 - **Vectors**: base-field and scalar-field arithmetic runs on 8 elements at once with
