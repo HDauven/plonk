@@ -12,6 +12,9 @@
 //! little-endian `u64` limbs in Montgomery form (`a * 2^256 mod r`), canonical
 //! in `[0, r)`.
 
+// Without `std`, only witnesses use this module.
+#![cfg_attr(not(feature = "std"), allow(dead_code))]
+
 use alloc::vec::Vec;
 
 use dusk_bls12_381::BlsScalar;
@@ -36,11 +39,26 @@ pub(crate) const ONE_MONT: [u64; 4] = [
     0x1824_b159_acc5_056f,
 ];
 
+/// `2^512 mod r`, which converts to Montgomery form.
+const R2: FastFr = FastFr([
+    0xc999_e990_f3f2_9c6d,
+    0x2b6c_edcb_8792_5c23,
+    0x05d3_1496_7254_398f,
+    0x0748_d9d9_9f59_ff11,
+]);
+
 /// BLS12-381 scalar field element in Montgomery form, bit-identical to
 /// `dusk_bls12_381::BlsScalar`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[repr(transparent)]
 pub(crate) struct FastFr(pub(crate) [u64; 4]);
+
+// `BlsScalar` holds the limbs that `BlsScalar::internal_repr` borrows from it.
+// With no room for anything else, both types have the same layout.
+const _: () = assert!(
+    size_of::<BlsScalar>() == size_of::<FastFr>()
+        && align_of::<BlsScalar>() == align_of::<FastFr>()
+);
 
 impl FastFr {
     pub(crate) const ZERO: Self = Self([0, 0, 0, 0]);
@@ -56,12 +74,23 @@ impl FastFr {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
     }
 
-    /// Convert back to canonical `BlsScalar` safely via Montgomery reduction
-    /// + `BlsScalar::from_raw`.
-    #[inline]
+    /// Returns the same reduced element as a `BlsScalar`.
+    #[inline(always)]
     pub(crate) fn to_bls(self) -> BlsScalar {
-        let canonical = self.mont_reduce_to_canonical();
-        BlsScalar::from_raw(canonical)
+        debug_assert!(self.is_reduced());
+        // SAFETY: the assertion above this type checks that both types consist
+        // of the same four limbs, and every value of them is initialized.
+        unsafe { core::mem::transmute::<Self, BlsScalar>(self) }
+    }
+
+    fn is_reduced(&self) -> bool {
+        self.0.iter().rev().lt(MODULUS.iter().rev())
+    }
+
+    /// Converts `limbs`, which must be below `r`, to Montgomery form.
+    #[inline]
+    pub(crate) fn from_canonical(limbs: [u64; 4]) -> Self {
+        mul_fast(Self(limbs), R2)
     }
 
     /// Reduce `self = a*R mod r` to canonical integer `a mod r` (`[u64; 4]`).
@@ -167,12 +196,19 @@ pub(crate) fn mul_portable(a: FastFr, b: FastFr) -> FastFr {
     sub_modulus_if_ge(t)
 }
 
-/// Detect x86_64 ADX + BMI2 support once.
+/// Detect x86_64 ADX + BMI2 support once. Always `false` without `std`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn has_adx_bmi2() -> bool {
-    std::arch::is_x86_feature_detected!("adx")
-        && std::arch::is_x86_feature_detected!("bmi2")
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_x86_feature_detected!("adx")
+            && std::arch::is_x86_feature_detected!("bmi2")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
 }
 
 /// Inline x86_64 ADX + BMI2 CIOS Montgomery multiplication by reference,
@@ -1029,6 +1065,34 @@ pub(crate) fn poly_ruffini_fast(
         quotient[i] = value;
     }
     quotient
+}
+
+#[inline]
+pub(crate) fn mul_fast(a: FastFr, b: FastFr) -> FastFr {
+    #[cfg(target_arch = "x86_64")]
+    if has_adx_bmi2() {
+        // SAFETY: runtime checked ADX + BMI2.
+        return unsafe { mul_adx_inner(a, b) };
+    }
+    mul_portable(a, b)
+}
+
+#[inline]
+pub(crate) fn invert_fast_fr_nonzero(v: FastFr) -> FastFr {
+    #[cfg(feature = "blst-backend")]
+    {
+        let mut inverse = blst::blst_fr::default();
+        // SAFETY: both pointers are to initialized elements in the Montgomery
+        // form that `FastFr` shares with `blst_fr`.
+        unsafe {
+            blst::blst_fr_eucl_inverse(&mut inverse, &blst::blst_fr { l: v.0 });
+        }
+        FastFr(inverse.l)
+    }
+    #[cfg(not(feature = "blst-backend"))]
+    {
+        FastFr::from_bls(&v.to_bls().invert().expect("nonzero"))
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -647,9 +647,7 @@ impl Prover {
             .iter()
             .map(|index| {
                 prover
-                    .public_inputs
-                    .get(index)
-                    .copied()
+                    .public_input(*index)
                     .ok_or(Error::PublicInputNotFound { index: *index })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -664,24 +662,12 @@ impl Prover {
         let mut c_scalars = vec![BlsScalar::zero(); size];
         let mut d_scalars = vec![BlsScalar::zero(); size];
 
-        if prover.proving_only {
-            prover.wire_rows.iter().enumerate().for_each(
-                |(i, &[a, b, c, d])| {
-                    a_scalars[i] = prover[a];
-                    b_scalars[i] = prover[b];
-                    c_scalars[i] = prover[c];
-                    d_scalars[i] = prover[d];
-                },
-            );
-        } else {
-            prover.constraints.iter().enumerate().for_each(
-                |(i, constraint)| {
-                    a_scalars[i] = prover[constraint.a];
-                    b_scalars[i] = prover[constraint.b];
-                    c_scalars[i] = prover[constraint.c];
-                    d_scalars[i] = prover[constraint.d];
-                },
-            );
+        for i in 0..prover.constraints() {
+            let [a, b, c, d] = prover.wires(i);
+            a_scalars[i] = prover[a];
+            b_scalars[i] = prover[b];
+            c_scalars[i] = prover[c];
+            d_scalars[i] = prover[d];
         }
 
         let wire_blinders = Self::sample_wire_blinders(rng);

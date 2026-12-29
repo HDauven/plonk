@@ -67,16 +67,12 @@ impl Composer {
         let f_x = BlsScalar::one() - b + (b * v);
         let f_x = self.append_witness(f_x);
 
-        let constraint = Constraint::new()
-            .mult(1)
-            .left(-BlsScalar::one())
-            .output(-BlsScalar::one())
-            .constant(1)
-            .a(bit)
-            .b(value)
-            .c(f_x);
-
-        self.append_gate(constraint);
+        self.append_arithmetic_row([bit, value, f_x, Self::ZERO], |c| {
+            c.mult(1)
+                .left(-BlsScalar::one())
+                .output(-BlsScalar::one())
+                .constant(1)
+        });
 
         f_x
     }
@@ -93,8 +89,12 @@ impl Composer {
         bit: Witness,
         value: Witness,
     ) -> Witness {
-        let constraint = Constraint::new().mult(1).a(bit).b(value);
+        let product = self[bit] * self[value];
+        let product = self.append_witness(product);
+        self.append_arithmetic_row([bit, value, product, Self::ZERO], |c| {
+            c.mult(1).output(-BlsScalar::one())
+        });
 
-        self.gate_mul(constraint)
+        product
     }
 }

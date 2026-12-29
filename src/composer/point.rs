@@ -10,10 +10,11 @@
 
 use dusk_bls12_381::BlsScalar;
 use dusk_jubjub::{EDWARDS_D, JubJubAffine, JubJubExtended, JubJubScalar};
-use subtle::{Choice, ConditionallySelectable};
+use subtle::ConstantTimeEq;
 
 use super::{
     Composer, Constraint, TorsionFreeWitnessPoint, Witness, WitnessPoint,
+    jubjub,
 };
 use crate::error::Error;
 
@@ -27,17 +28,12 @@ pub(super) const EIGHT_INV: JubJubScalar = JubJubScalar::from_raw([
     0x01cfb69d4ca675f5,
 ]);
 
-/// Reject an extended point that has no affine image.
+/// Returns the affine image of an extended point.
 ///
 /// A `JubJubExtended` represents the affine point `(U/Z, V/Z)`, so `Z = 0`
-/// denotes no point at all; the point entry points below reject it before
-/// projecting to affine.
-fn reject_degenerate_z(point: &JubJubExtended) -> Result<(), Error> {
-    if point.get_z() == BlsScalar::zero() {
-        return Err(Error::JubJubPointDegenerate);
-    }
-
-    Ok(())
+/// denotes no point at all, which this rejects.
+fn affine_image(point: &JubJubExtended) -> Result<JubJubAffine, Error> {
+    jubjub::to_affine(point).ok_or(Error::JubJubPointDegenerate)
 }
 
 /// Embedded-curve point gadgets
@@ -59,10 +55,9 @@ impl Composer {
         &mut self,
         point: P,
     ) -> Result<WitnessPoint, Error> {
-        let point = point.into();
-        reject_degenerate_z(&point)?;
+        let affine = affine_image(&point.into())?;
 
-        Ok(self.append_affine_point(JubJubAffine::from(point)))
+        Ok(self.append_affine_point(affine))
     }
 
     /// Allocate the coordinates of an affine point as private witnesses.
@@ -100,7 +95,7 @@ impl Composer {
         point: P,
     ) -> Result<TorsionFreeWitnessPoint, Error> {
         let point = point.into();
-        reject_degenerate_z(&point)?;
+        let affine = affine_image(&point)?;
 
         // `is_torsion_free` alone accepts some off-curve coordinate pairs
         // (e.g. `(0, 0)`, which the order-multiplication ladder collapses
@@ -108,12 +103,11 @@ impl Composer {
         // Checked on the extended point, `is_on_curve` also ties `T1 · T2` to
         // the affine coordinates, rejecting an inconsistent extended
         // representation of an otherwise honest point.
-        let is_member = point.is_on_curve() & point.is_torsion_free();
-        if !bool::from(is_member) {
+        if !bool::from(point.is_on_curve()) || !jubjub::is_torsion_free(&affine)
+        {
             return Err(Error::JubJubPointNotTorsionFree);
         }
 
-        let affine = JubJubAffine::from(point);
         let x = self.append_constant(affine.get_u());
         let y = self.append_constant(affine.get_v());
 
@@ -141,10 +135,7 @@ impl Composer {
         &mut self,
         point: P,
     ) -> Result<WitnessPoint, Error> {
-        let point = point.into();
-        reject_degenerate_z(&point)?;
-
-        let affine = JubJubAffine::from(point);
+        let affine = affine_image(&point.into())?;
         let witness = self.append_affine_point(affine);
 
         self.assert_equal_constant(
@@ -189,10 +180,7 @@ impl Composer {
         point: WitnessPoint,
         public: P,
     ) -> Result<(), Error> {
-        let public = public.into();
-        reject_degenerate_z(&public)?;
-
-        let public = JubJubAffine::from(public);
+        let public = affine_image(&public.into())?;
 
         self.assert_equal_constant(
             *point.x(),
@@ -249,10 +237,11 @@ impl Composer {
         // a dishonest assignment only changes which constraint rejects.
         let point_value = JubJubAffine::from_raw_unchecked(u, v);
         let q = if bool::from(point_value.is_on_curve()) {
-            (JubJubExtended::from(point_value) * EIGHT_INV).into()
+            jubjub::mul_public_scalar(&point_value, &jubjub::naf(&EIGHT_INV))
         } else {
-            JubJubAffine::identity()
-        };
+            None
+        }
+        .unwrap_or(JubJubAffine::identity());
 
         self.assert_torsion_free_gates(point, q);
 
@@ -288,20 +277,15 @@ impl Composer {
         );
 
         // Constrain point == [8]·Q
-        if bool::from(q_aff.is_on_curve()) {
-            let mut ext = [JubJubExtended::identity(); 3];
-            ext[0] = JubJubExtended::from(q_aff).double();
-            ext[1] = ext[0].double();
-            ext[2] = ext[1].double();
-            let mut aff = [JubJubAffine::identity(); 3];
-            for (dst, src) in
-                aff.iter_mut().zip(dusk_jubjub::batch_normalize(&mut ext))
-            {
-                *dst = src;
-            }
-            let q2 = self.add_point_gates_with_sum(q, q, aff[0]);
-            let q4 = self.add_point_gates_with_sum(q2, q2, aff[1]);
-            let q8 = self.add_point_gates_with_sum(q4, q4, aff[2]);
+        let multiples = match bool::from(q_aff.is_on_curve()) {
+            true => jubjub::doublings(&q_aff),
+            false => None,
+        };
+        if let Some(multiples) = multiples {
+            let [q2, q4, q8] = multiples;
+            let q2 = self.add_point_gates_with_sum(q, q, q2);
+            let q4 = self.add_point_gates_with_sum(q2, q2, q4);
+            let q8 = self.add_point_gates_with_sum(q4, q4, q8);
             self.assert_equal_point(point, q8);
         } else {
             let q2 = self.add_point_gates(q, q);
@@ -388,15 +372,10 @@ impl Composer {
         let p1 = JubJubAffine::from_raw_unchecked(self[x_1], self[y_1]);
         let p2 = JubJubAffine::from_raw_unchecked(self[x_2], self[y_2]);
 
-        let sum = JubJubExtended::from(p1) + p2;
         // Malformed witness coordinates can produce an extended sum with no
         // affine image. Keep witness generation total and let the gates reject
-        // the assignment. Honest curve additions always take the other arm.
-        let point = if sum.get_z() == BlsScalar::zero() {
-            JubJubAffine::identity()
-        } else {
-            sum.into()
-        };
+        // the assignment. Honest curve additions always have one.
+        let point = jubjub::add(&p1, &p2).unwrap_or(JubJubAffine::identity());
 
         self.add_point_gates_with_sum(a, b, point)
     }
@@ -422,14 +401,10 @@ impl Composer {
         let y_3 = self.append_witness(y_3);
 
         // Add the rest of the prepared points into the composer
-        let constraint = Constraint::new().a(x_1).b(y_1).c(x_2).d(y_2);
-        let constraint = Constraint::group_add_variable_base(&constraint);
-
-        self.append_custom_gate(constraint);
-
-        let constraint = Constraint::new().a(x_3).b(y_3).d(x_1_y_2);
-
-        self.append_custom_gate(constraint);
+        self.append_row([x_1, y_1, x_2, y_2], |c| {
+            Constraint::group_add_variable_base(&c)
+        });
+        self.append_row([x_3, y_3, Self::ZERO, x_1_y_2], |c| c);
 
         WitnessPoint::new(x_3, y_3)
     }
@@ -495,66 +470,35 @@ impl Composer {
             self[*point.x()],
             self[*point.y()],
         );
-        let all_bits_boolean = scalar_bits.iter().all(|&b| {
-            self[b] == BlsScalar::zero() || self[b] == BlsScalar::one()
-        });
+        let (zero, one) = (BlsScalar::zero(), BlsScalar::one());
+        let all_bits_boolean = scalar_bits
+            .iter()
+            .all(|&bit| self[bit] == zero || self[bit] == one);
 
-        if bool::from(p_aff.is_on_curve()) && all_bits_boolean {
-            // Compute all 504 intermediate curve points in extended coordinates
-            // and normalize them in a single batched inversion instead of 504
-            // serial field inversions.
-            let mut ext_points = [JubJubExtended::identity(); 504];
-            let mut cur = JubJubExtended::identity();
-            let mut all_nonzero_z = true;
+        // All 504 intermediate points share a single inversion.
+        let points = if bool::from(p_aff.is_on_curve()) && all_bits_boolean {
+            let bits = scalar_bits.map(|bit| self[bit].ct_eq(&one));
+            jubjub::double_and_add(&p_aff, &bits)
+        } else {
+            None
+        };
+        if let Some(points) = points {
+            let (points, _) = points.as_chunks::<2>();
+            for ([doubled, sum], bit) in
+                points.iter().zip(scalar_bits.iter().rev())
+            {
+                result =
+                    self.add_point_gates_with_sum(result, result, *doubled);
 
-            for (idx, &bit) in scalar_bits.iter().rev().enumerate() {
-                let doubled = cur.double();
-                ext_points[2 * idx] = doubled;
-                let is_one =
-                    Choice::from(u8::from(self[bit] == BlsScalar::one()));
-                let addend = JubJubAffine::conditional_select(
-                    &JubJubAffine::identity(),
-                    &p_aff,
-                    is_one,
-                );
-                cur = doubled + addend;
-                ext_points[2 * idx + 1] = cur;
-                if doubled.get_z() == BlsScalar::zero()
-                    || cur.get_z() == BlsScalar::zero()
-                {
-                    all_nonzero_z = false;
-                }
+                // The bits are already boolean-constrained by the
+                // decomposition, so the unconstrained seam is sound here
+                // and saves a gate per round.
+                let point_to_add = self.select_identity_gates(*bit, point);
+                result =
+                    self.add_point_gates_with_sum(result, point_to_add, *sum);
             }
 
-            if all_nonzero_z {
-                let mut aff_points = [JubJubAffine::identity(); 504];
-                for (dst, src) in aff_points
-                    .iter_mut()
-                    .zip(dusk_jubjub::batch_normalize(&mut ext_points))
-                {
-                    *dst = src;
-                }
-
-                for (idx, bit) in scalar_bits.iter().rev().enumerate() {
-                    result = self.add_point_gates_with_sum(
-                        result,
-                        result,
-                        aff_points[2 * idx],
-                    );
-
-                    // The bits are already boolean-constrained by the
-                    // decomposition, so the unconstrained seam is sound here
-                    // and saves a gate per round.
-                    let point_to_add = self.select_identity_gates(*bit, point);
-                    result = self.add_point_gates_with_sum(
-                        result,
-                        point_to_add,
-                        aff_points[2 * idx + 1],
-                    );
-                }
-
-                return TorsionFreeWitnessPoint::new_unchecked(result);
-            }
+            return TorsionFreeWitnessPoint::new_unchecked(result);
         }
 
         for bit in scalar_bits.iter().rev() {

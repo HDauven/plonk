@@ -14,7 +14,9 @@ pub(crate) mod ecc;
 pub(crate) mod witness;
 
 pub use constraint::Constraint;
-pub(crate) use constraint::{Selector, WiredWitness};
+pub(crate) use constraint::Selector;
+#[cfg(any(test, feature = "debug"))]
+pub(crate) use constraint::WiredWitness;
 pub use ecc::{TorsionFreeWitnessPoint, WitnessPoint};
 pub(crate) use witness::WireData;
 pub use witness::Witness;

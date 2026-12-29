@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Optimize circuit synthesis in `Prover::prove`
 - Enable `blst-backend` by default, which compiles C and assembly; build with `--no-default-features --features std` for a pure-Rust crate
 - Share the keys and tables of a `Prover` between its clones when `std` is enabled
 - Build the quotient tables of a `Prover` in its first proof instead of in `Compiler::compile` and `Prover::try_from_bytes`

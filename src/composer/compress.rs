@@ -174,9 +174,7 @@ impl CompressedCircuit {
         hades_optimization: bool,
         composer: Composer,
     ) -> Vec<u8> {
-        let mut public_inputs: Vec<_> =
-            composer.public_inputs.keys().copied().collect();
-        public_inputs.sort();
+        let public_inputs = composer.public_input_indexes();
 
         let witnesses = composer.witnesses.len();
         let polynomials = composer.constraints;

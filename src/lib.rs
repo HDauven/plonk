@@ -65,9 +65,11 @@ if #[cfg(feature = "alloc")] {
     #[cfg_attr(not(feature = "std"), macro_use)]
     extern crate alloc;
 
+    #[cfg(test)]
     mod bit_iterator;
     mod compiler;
     mod composer;
+    pub(crate) mod fast_fr;
     mod runtime;
     mod util;
     mod transcript;
@@ -78,8 +80,6 @@ if #[cfg(feature = "alloc")] {
 pub(crate) mod blst_backend;
 #[cfg(feature = "debug")]
 pub(crate) mod debugger;
-#[cfg(feature = "std")]
-pub(crate) mod fast_fr;
 #[cfg(feature = "std")]
 pub(crate) mod fast_quotient;
 
