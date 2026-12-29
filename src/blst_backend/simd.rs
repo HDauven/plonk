@@ -509,57 +509,54 @@ fn carry<S: Lanes>(s: S, mut t: Fe<S>) -> Fe<S> {
     t
 }
 
-/// One round of Montgomery multiplication: `t = (t + a * bi + q * p) / 2^52`.
+/// Montgomery reduction: `t / 2^416` plus less than `p`, with limbs below
+/// `2^58` if the columns of `t` sum up at most 16 halves of products.
+///
+/// Each step clears one column and has to wait for the one before, so it has
+/// as few operations in a row as possible.
 #[inline(always)]
-fn mul_round<S: Lanes>(
-    s: S,
-    t: &Fe<S>,
-    a: &Fe<S>,
-    bi: S::V,
-    p: &Fe<S>,
-) -> Fe<S> {
+fn reduce_wide<S: Lanes>(s: S, mut t: [S::V; 16]) -> Fe<S> {
     let zero = s.splat(0);
-    let t0 = s.madd_lo(t[0], a[0], bi);
-    let q = s.madd_lo(zero, t0, s.splat(P_INV));
-    let mut out = [zero; 8];
-    // The low 52 bits of this limb cancel; the rest moves up.
-    out[0] = s.add(t[1], s.shr(s.madd_lo(t0, q, p[0]), 52));
-    let mut j = 1;
-    while j < 7 {
-        out[j] = t[j + 1];
-        j += 1;
+    let mut i = 0;
+    while i < 8 {
+        let q = s.madd_lo(zero, t[i], s.splat(P_INV));
+        // The low 52 bits of the column cancel, with a carry unless they are
+        // zero.
+        let carry = s.shr(s.add(t[i], s.splat(LIMB_MASK)), 52);
+        let carry = s.madd_hi(carry, q, s.splat(P[0]));
+        t[i + 1] = s.add(s.madd_lo(t[i + 1], q, s.splat(P[1])), carry);
+        let mut j = 2;
+        while j < 8 {
+            t[i + j] = s.madd_lo(t[i + j], q, s.splat(P[j]));
+            t[i + j] = s.madd_hi(t[i + j], q, s.splat(P[j - 1]));
+            j += 1;
+        }
+        t[i + 8] = s.madd_hi(t[i + 8], q, s.splat(P[7]));
+        i += 1;
     }
-    let mut j = 0;
-    while j < 7 {
-        out[j] = s.madd_lo(out[j], a[j + 1], bi);
-        out[j] = s.madd_lo(out[j], q, p[j + 1]);
-        out[j] = s.madd_hi(out[j], a[j], bi);
-        out[j] = s.madd_hi(out[j], q, p[j]);
-        j += 1;
-    }
-    out[7] = s.madd_hi(s.madd_hi(zero, a[7], bi), q, p[7]);
-    out
+    [t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]]
 }
 
 /// Montgomery product with limbs below `2^58` instead of clean ones.
 #[inline(always)]
 fn mul_unclean<S: Lanes>(s: S, a: &Fe<S>, b: &Fe<S>) -> Fe<S> {
-    let p = splat_fe(s, &P);
-    let t = [s.splat(0); 8];
-    let t = mul_round(s, &t, a, b[0], &p);
-    let t = mul_round(s, &t, a, b[1], &p);
-    let t = mul_round(s, &t, a, b[2], &p);
-    let t = mul_round(s, &t, a, b[3], &p);
-    let t = mul_round(s, &t, a, b[4], &p);
-    let t = mul_round(s, &t, a, b[5], &p);
-    let t = mul_round(s, &t, a, b[6], &p);
-    mul_round(s, &t, a, b[7], &p)
+    let mut wide = [s.splat(0); 16];
+    let mut i = 0;
+    while i < 8 {
+        let mut j = 0;
+        while j < 8 {
+            wide[i + j] = s.madd_lo(wide[i + j], a[j], b[i]);
+            wide[i + j + 1] = s.madd_hi(wide[i + j + 1], a[j], b[i]);
+            j += 1;
+        }
+        i += 1;
+    }
+    reduce_wide(s, wide)
 }
 
 /// Montgomery square with limbs below `2^58` instead of clean ones.
 ///
-/// Adds the doubled cross products of row `i` just before reduction needs
-/// them, which saves 56 of the 128 products of the operand scan.
+/// Doubling the cross products saves 56 of the 128 products of `mul_unclean`.
 #[inline(always)]
 fn sqr_unclean<S: Lanes>(s: S, a: &Fe<S>) -> Fe<S> {
     let zero = s.splat(0);
@@ -581,28 +578,7 @@ fn sqr_unclean<S: Lanes>(s: S, a: &Fe<S>) -> Fe<S> {
         wide[hi] = s.madd_hi(s.add(wide[hi], wide[hi]), a[i], a[i]);
         i += 1;
     }
-
-    let mut i = 0;
-    while i < 8 {
-        let q = s.madd_lo(zero, wide[i], s.splat(P_INV));
-        let low = s.madd_lo(wide[i], q, s.splat(P[0]));
-        wide[i + 1] = s.add(wide[i + 1], s.shr(low, 52));
-        let mut j = 0;
-        while j < 7 {
-            let acc = s.madd_hi(wide[i + j + 1], q, s.splat(P[j]));
-            wide[i + j + 1] = s.madd_lo(acc, q, s.splat(P[j + 1]));
-            j += 1;
-        }
-        wide[i + 8] = s.madd_hi(wide[i + 8], q, s.splat(P[7]));
-        i += 1;
-    }
-    let mut out = [zero; 8];
-    let mut i = 0;
-    while i < 8 {
-        out[i] = wide[i + 8];
-        i += 1;
-    }
-    out
+    reduce_wide(s, wide)
 }
 
 /// Montgomery product `a * b / 2^416 mod p`, below `p + 2^-20 * p`.
