@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn prover_keys_reject_polynomials_over_degree() {
         let (prover, _) = compiled();
-        let mut key = prover.prover_key;
+        let mut key = (*prover.prover_key).clone();
         // One coefficient too many, with matching coset evaluations.
         let domain = key.arithmetic.q_m.1.domain();
         let poly = Polynomial::from_coefficients_vec(vec![
@@ -396,7 +396,7 @@ mod tests {
         // Every pair holds the constant one, which fits any `n`, so only the
         // size rule separates the two keys.
         let archive_for = |n: usize| {
-            let mut key = compiled().0.prover_key;
+            let mut key = (*compiled().0.prover_key).clone();
             let domain = EvaluationDomain::new(8 * n).unwrap();
             let one = Polynomial::from_coefficients_vec(vec![BlsScalar::one()]);
             let evals = domain.coset_fft(&one);
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn archived_prover_keys_match_their_decoder() {
         let (prover, _) = compiled();
-        let key = prover.prover_key;
+        let key = (*prover.prover_key).clone();
         let bytes = archive(&key);
         assert_eq!(rkyv::from_bytes::<ProverKey>(&bytes).unwrap(), key);
 

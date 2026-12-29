@@ -14,6 +14,7 @@ use dusk_bls12_381::BlsScalar;
 use super::{Composer, Constraint, WireData};
 
 mod soundness;
+mod synthesis;
 
 #[test]
 fn minus_one_keeps_its_previous_limbs() {

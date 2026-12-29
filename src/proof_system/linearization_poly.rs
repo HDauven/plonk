@@ -20,7 +20,7 @@ use crate::archive::{InvalidArchive, check_fields, unarchive};
 #[cfg(feature = "alloc")]
 use crate::{
     fft::{EvaluationDomain, Polynomial},
-    proof_system::{ProverKey, proof},
+    proof_system::ProverKey,
 };
 
 /// Subset of all of the evaluations. These evaluations
@@ -201,104 +201,150 @@ impl Serializable<{ 15 * BlsScalar::SIZE }> for ProofEvaluations {
     }
 }
 
-/// Compute the linearization polynomial.
+impl ProofEvaluations {
+    /// The part of the linearization that is known from the evaluations: its
+    /// polynomial has the value of this, negated, at the evaluation point.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn linearization_constant(
+        &self,
+        l1_eval: &BlsScalar,
+        pi_eval: &BlsScalar,
+        alpha: &BlsScalar,
+        beta: &BlsScalar,
+        gamma: &BlsScalar,
+    ) -> BlsScalar {
+        pi_eval
+            - l1_eval * alpha.square()
+            - alpha
+                * (self.a_eval + beta * self.s_sigma_1_eval + gamma)
+                * (self.b_eval + beta * self.s_sigma_2_eval + gamma)
+                * (self.c_eval + beta * self.s_sigma_3_eval + gamma)
+                * (self.d_eval + gamma)
+                * self.z_eval
+    }
+}
+
+/// The polynomials that make up the linearization polynomial, and the factor of
+/// each. `t_polys` are the chunks of the quotient.
 #[cfg(feature = "alloc")]
+pub(crate) fn terms<'a>(
+    prover_key: &'a ProverKey,
+    challenges: &LinearizationChallenges,
+    z_poly: &'a Polynomial,
+    evaluations: &ProofEvaluations,
+    domain: &EvaluationDomain,
+    t_polys: [&'a Polynomial; 4],
+) -> [(BlsScalar, &'a Polynomial); 16] {
+    use crate::proof_system::widget::ecc::curve_addition::ProverKey as CurveAddProverKey;
+    use crate::proof_system::widget::ecc::scalar_mul::fixed_base::ProverKey as FixedBaseProverKey;
+    use crate::proof_system::widget::logic::ProverKey as LogicProverKey;
+    use crate::proof_system::widget::permutation::ProverKey as PermutationProverKey;
+    use crate::proof_system::widget::range::ProverKey as RangeProverKey;
+
+    let q_arith = evaluations.q_arith_eval;
+    let arith_q_m = evaluations.a_eval * evaluations.b_eval * q_arith;
+    let arith_q_l = evaluations.a_eval * q_arith;
+    let arith_q_r = evaluations.b_eval * q_arith;
+    let arith_q_o = evaluations.c_eval * q_arith;
+    let arith_q_f = evaluations.d_eval * q_arith;
+
+    let range_scalar = RangeProverKey::linearization_scalar(
+        &challenges.range_separation,
+        evaluations,
+    );
+    let logic_scalar = LogicProverKey::linearization_scalar(
+        &challenges.logic_separation,
+        evaluations,
+    );
+    let fixed_scalar = FixedBaseProverKey::linearization_scalar(
+        &challenges.fixed_base_separation,
+        evaluations,
+    );
+    let var_scalar = CurveAddProverKey::linearization_scalar(
+        &challenges.variable_base_separation,
+        evaluations,
+    );
+
+    // Pass `domain` explicitly rather than inferring `z_poly.degree() - 2`:
+    // on a 4-row circuit when the linear and quadratic permutation blinders
+    // are zero (and the constant blinder is nonzero), `z_poly` has degree 4,
+    // so `z_poly.degree() - 2` evaluates `L_1` over a 2-element domain and
+    // produces an invalid proof. Using the actual proving `domain` fixes that
+    // edge case (an intentional bug-fix exception to strict byte-for-byte
+    // proof compatibility with `master`).
+    let (z_poly_scalar, s_sigma_4_scalar) =
+        PermutationProverKey::linearization_scalars(
+            domain,
+            &challenges.z,
+            (&challenges.alpha, &challenges.beta, &challenges.gamma),
+            (
+                &evaluations.a_eval,
+                &evaluations.b_eval,
+                &evaluations.c_eval,
+                &evaluations.d_eval,
+            ),
+            (
+                &evaluations.s_sigma_1_eval,
+                &evaluations.s_sigma_2_eval,
+                &evaluations.s_sigma_3_eval,
+            ),
+            &evaluations.z_eval,
+        );
+
+    let domain_size = domain.size() as u64;
+    let z_n = challenges.z.pow(&[domain_size, 0, 0, 0]);
+    let z_two_n = z_n.square();
+    let z_three_n = z_two_n * z_n;
+
+    let z_h_eval = -(z_n - BlsScalar::one());
+    let t_low_scalar = z_h_eval;
+    let t_mid_scalar = z_h_eval * z_n;
+    let t_high_scalar = z_h_eval * z_two_n;
+    let t_fourth_scalar = z_h_eval * z_three_n;
+
+    [
+        (arith_q_m, &prover_key.arithmetic.q_m.0),
+        (arith_q_l, &prover_key.arithmetic.q_l.0),
+        (arith_q_r, &prover_key.arithmetic.q_r.0),
+        (arith_q_o, &prover_key.arithmetic.q_o.0),
+        (arith_q_f, &prover_key.arithmetic.q_f.0),
+        (q_arith, &prover_key.arithmetic.q_c.0),
+        (range_scalar, &prover_key.range.q_range.0),
+        (logic_scalar, &prover_key.logic.q_logic.0),
+        (fixed_scalar, &prover_key.fixed_base.q_fixed_group_add.0),
+        (var_scalar, &prover_key.variable_base.q_variable_group_add.0),
+        (z_poly_scalar, z_poly),
+        (s_sigma_4_scalar, &prover_key.permutation.s_sigma_4.0),
+        (t_low_scalar, t_polys[0]),
+        (t_mid_scalar, t_polys[1]),
+        (t_high_scalar, t_polys[2]),
+        (t_fourth_scalar, t_polys[3]),
+    ]
+}
+
+/// Compute the linearization polynomial.
+#[cfg(all(test, feature = "alloc"))]
 pub(crate) fn compute(
     prover_key: &ProverKey,
     challenges: &LinearizationChallenges,
     z_poly: &Polynomial,
     evaluations: &ProofEvaluations,
     domain: &EvaluationDomain,
-    t_low_poly: &Polynomial,
-    t_mid_poly: &Polynomial,
-    t_high_poly: &Polynomial,
-    t_fourth_poly: &Polynomial,
+    t_polys: [&Polynomial; 4],
     pub_inputs: &[BlsScalar],
 ) -> Polynomial {
-    let f_1 =
-        compute_circuit_satisfiability(challenges, evaluations, prover_key);
-
-    let pi_eval = proof::alloc::compute_barycentric_eval(
+    let pi_eval = crate::proof_system::proof::alloc::compute_barycentric_eval(
         pub_inputs,
         &challenges.z,
         domain,
     );
-
-    let f_1 = &f_1 + &pi_eval;
-
-    let f_2 = prover_key.permutation.compute_linearization(
-        &challenges.z,
-        (&challenges.alpha, &challenges.beta, &challenges.gamma),
-        (
-            &evaluations.a_eval,
-            &evaluations.b_eval,
-            &evaluations.c_eval,
-            &evaluations.d_eval,
-        ),
-        (
-            &evaluations.s_sigma_1_eval,
-            &evaluations.s_sigma_2_eval,
-            &evaluations.s_sigma_3_eval,
-        ),
-        &evaluations.z_eval,
-        z_poly,
-    );
-
-    let domain_size = domain.size();
-
-    let z_n = challenges.z.pow(&[domain_size as u64, 0, 0, 0]);
-    let z_two_n = challenges.z.pow(&[2 * domain_size as u64, 0, 0, 0]);
-    let z_three_n = challenges.z.pow(&[3 * domain_size as u64, 0, 0, 0]);
-
-    let a = t_low_poly;
-    let b = t_mid_poly * &z_n;
-    let c = t_high_poly * &z_two_n;
-    let d = t_fourth_poly * &z_three_n;
-    let abc = &(a + &b) + &c;
-
-    let quot = &abc + &d;
-
-    let z_h_eval = -domain.evaluate_vanishing_polynomial(&challenges.z);
-
-    let quot = &quot * &z_h_eval;
-
-    let f = &f_1 + &f_2;
-
-    // r_poly
-    &f + &quot
-}
-
-#[cfg(feature = "alloc")]
-fn compute_circuit_satisfiability(
-    challenges: &LinearizationChallenges,
-    evaluations: &ProofEvaluations,
-    prover_key: &ProverKey,
-) -> Polynomial {
-    let a = prover_key.arithmetic.compute_linearization(evaluations);
-
-    let b = prover_key
-        .range
-        .compute_linearization(&challenges.range_separation, evaluations);
-
-    let c = prover_key
-        .logic
-        .compute_linearization(&challenges.logic_separation, evaluations);
-
-    let d = prover_key
-        .fixed_base
-        .compute_linearization(&challenges.fixed_base_separation, evaluations);
-
-    let e = prover_key.variable_base.compute_linearization(
-        &challenges.variable_base_separation,
-        evaluations,
-    );
-
-    let mut linearization_poly = &a + &b;
-    linearization_poly += &c;
-    linearization_poly += &d;
-    linearization_poly += &e;
-
-    linearization_poly
+    let mut sum = Polynomial::from_coefficients_vec(vec![pi_eval]);
+    for (factor, polynomial) in
+        terms(prover_key, challenges, z_poly, evaluations, domain, t_polys)
+    {
+        sum += (factor, polynomial);
+    }
+    sum
 }
 
 #[cfg(test)]

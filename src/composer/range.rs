@@ -7,14 +7,14 @@
 //! Range-check gadgets: the shared base-4 decomposition and the two public
 //! entry points that delegate to it.
 
-use alloc::vec::Vec;
 use core::cmp;
 
 use dusk_bls12_381::BlsScalar;
 
-use super::bits::recompose_bits;
-use super::{Composer, Constraint, WiredWitness, Witness};
-use crate::bit_iterator::BitIterator8;
+use super::bits::{
+    accumulator, canonical_limbs, low_bits, power_of_two, shift_right,
+};
+use super::{Composer, Constraint, Witness};
 
 /// Range-check gadgets
 impl Composer {
@@ -95,9 +95,9 @@ impl Composer {
         // `[0, 2^(num_bits - 1))` and `top_bit` boolean — so value <
         // 2^num_bits.
         let top = num_bits - 1;
-        let value_bits = self[value].to_bits();
-        let lower_value = recompose_bits(&value_bits, 0, top);
-        let top_bit_value = BlsScalar::from(value_bits[top] as u64);
+        let limbs = canonical_limbs(&self[value]);
+        let lower_value = BlsScalar::from_raw(low_bits(&limbs, top));
+        let top_bit_value = BlsScalar::from(shift_right(&limbs, top)[0] & 1);
 
         let lower = self.append_witness(lower_value);
         self.range_check_even(lower, top);
@@ -108,7 +108,7 @@ impl Composer {
         let recomposed = self.gate_add(
             Constraint::new()
                 .left(1)
-                .right(BlsScalar::pow_of_2(top as u64))
+                .right(power_of_two(top))
                 .a(lower)
                 .b(top_bit),
         );
@@ -127,78 +127,31 @@ impl Composer {
             return;
         }
 
-        // convert witness to bit representation and reverse
-        let bits = self[witness];
-        let bit_iter = BitIterator8::new(bits.to_bytes());
-        let mut bits: Vec<_> = bit_iter.collect();
-        bits.reverse();
-
         // each gate holds 4 quads (2 bits each), so one gate accumulates 8 bits
-        let mut num_gates = num_bits >> 3;
-        if !num_bits.is_multiple_of(8) {
-            num_gates += 1;
-        }
-
-        // a gate holds 4 quads
+        let num_gates = num_bits.div_ceil(8);
         let num_quads = num_gates * 4;
 
         // the wires are left-padded with the difference between the quads count
         // and the bits argument
-        let pad = 1 + (((num_quads << 1) - num_bits) >> 1);
+        let pad = 1 + (num_quads - num_bits / 2);
 
-        // last gate is reserved for either the genesis quad or the padding
-        let used_gates = num_gates + 1;
-
-        let base = Constraint::range(&Constraint::new());
-        let mut constraints = vec![base; used_gates];
-
-        let mut accumulators: Vec<Witness> = Vec::new();
-        let mut accumulator = BlsScalar::zero();
-        let four = BlsScalar::from(4);
-
+        let value = low_bits(&canonical_limbs(&self[witness]), num_bits);
+        // the last row is reserved for the last accumulator
+        let mut rows = [[Self::ZERO; 4]; 256 / 8 + 1];
+        let mut accumulator_var = Self::ZERO;
         for i in pad..=num_quads {
-            // convert each pair of bits to quads
-            let bit_index = (num_quads - i) << 1;
-            let q_0 = bits[bit_index] as u64;
-            let q_1 = bits[bit_index + 1] as u64;
-            let quad = q_0 + (2 * q_1);
+            let value = accumulator(&value, num_bits, i - pad);
+            accumulator_var = self.append_witness(value);
 
-            accumulator = four * accumulator;
-            accumulator += BlsScalar::from(quad);
-
-            let accumulator_var = self.append_witness(accumulator);
-            accumulators.push(accumulator_var);
-
-            let idx = i / 4;
             // wires fill D, C, B, A within each gate as `i` advances
-            let wire = [
-                WiredWitness::D,
-                WiredWitness::C,
-                WiredWitness::B,
-                WiredWitness::A,
-            ][i % 4];
-
-            constraints[idx].set_witness(wire, accumulator_var);
+            rows[i / 4][3 - i % 4] = accumulator_var;
         }
 
-        // last constraint is zeroed as it is reserved for the genesis quad or
-        // padding
-        if let Some(c) = constraints.last_mut() {
-            *c = Constraint::new();
+        for row in &rows[..num_gates] {
+            self.append_row(*row, |c| Constraint::range(&c));
         }
+        self.append_row(rows[num_gates], |c| c);
 
-        if let Some(accumulator) = accumulators.last()
-            && let Some(c) = constraints.last_mut()
-        {
-            c.set_witness(WiredWitness::D, *accumulator);
-        }
-
-        constraints
-            .into_iter()
-            .for_each(|c| self.append_custom_gate(c));
-
-        if let Some(accumulator) = accumulators.last() {
-            self.assert_equal(*accumulator, witness);
-        }
+        self.assert_equal(accumulator_var, witness);
     }
 }

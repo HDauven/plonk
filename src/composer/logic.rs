@@ -8,12 +8,8 @@
 //! and `xor` entry points wrapping it, and the binding of the widget's
 //! accumulators to its input witnesses.
 
-use alloc::vec::Vec;
-
-use dusk_bls12_381::BlsScalar;
-
-use super::{Composer, Constraint, WiredWitness, Witness};
-use crate::bit_iterator::BitIterator8;
+use super::bits::{accumulator, canonical_limbs, low_bits, shift_right};
+use super::{Composer, Constraint, Witness};
 
 /// Bitwise logic gadgets
 impl Composer {
@@ -61,16 +57,13 @@ impl Composer {
         let num_bits = BIT_PAIRS * 2;
         let num_quads = BIT_PAIRS;
 
-        let bls_four = BlsScalar::from(4u64);
-        let mut left_acc = BlsScalar::zero();
-        let mut right_acc = BlsScalar::zero();
-        let mut out_acc = BlsScalar::zero();
-
         // skip bits outside of argument `num_bits`
-        let a_bit_iter = BitIterator8::new(self[a].to_bytes());
-        let a_bits: Vec<_> = a_bit_iter.skip(256 - num_bits).collect();
-        let b_bit_iter = BitIterator8::new(self[b].to_bytes());
-        let b_bits: Vec<_> = b_bit_iter.skip(256 - num_bits).collect();
+        let left = low_bits(&canonical_limbs(&self[a]), num_bits);
+        let right = low_bits(&canonical_limbs(&self[b]), num_bits);
+        let out: [u64; 4] = core::array::from_fn(|i| match is_component_xor {
+            true => left[i] ^ right[i],
+            false => left[i] & right[i],
+        });
 
         //
         // * +-----+-----+-----+-----+
@@ -89,71 +82,41 @@ impl Composer {
         //
         // `wn` product accumulators will safeguard the quotient polynomial.
 
-        let mut constraint = if is_component_xor {
-            Constraint::logic_xor(&Constraint::new())
-        } else {
-            Constraint::logic(&Constraint::new())
-        };
+        // accumulators of the row, from the round before it
+        let [mut left_acc, mut right_acc, mut out_acc] = [Self::ZERO; 3];
 
         for i in 0..num_quads {
-            // commit every accumulator
-            let idx = i * 2;
-
-            let l = (a_bits[idx] as u8) << 1;
-            let r = a_bits[idx + 1] as u8;
-            let left_quad = l + r;
-            let left_quad_bls = BlsScalar::from(left_quad as u64);
-
-            let l = (b_bits[idx] as u8) << 1;
-            let r = b_bits[idx + 1] as u8;
-            let right_quad = l + r;
-            let right_quad_bls = BlsScalar::from(right_quad as u64);
-
-            let out_quad_bls = if is_component_xor {
-                left_quad ^ right_quad
-            } else {
-                left_quad & right_quad
-            } as u64;
-            let out_quad_bls = BlsScalar::from(out_quad_bls);
-
             // `w` argument to safeguard the quotient polynomial
-            let prod_quad_bls = (left_quad * right_quad) as u64;
-            let prod_quad_bls = BlsScalar::from(prod_quad_bls);
+            let quad = |value| {
+                let acc: [u64; 4] = shift_right(value, num_bits - 2 * (i + 1));
+                acc[0] & 3
+            };
+            let prod_quad = quad(&left) * quad(&right);
 
-            // Now that we've computed this round results, we need to apply the
-            // logic transition constraint that will check that
+            // The logic transition constraint will check that
             //   a_{i+1} - (a_i << 2) < 4
             //   b_{i+1} - (b_i << 2) < 4
             //   d_{i+1} - (d_i << 2) < 4   with d_i = a_i [& OR ^] b_i
             // Note that multiplying by four is the equivalent of shifting the
             // bits two positions to the left.
+            let [wit_a, wit_b] = [&left, &right].map(|value| {
+                self.append_witness(accumulator(value, num_bits, i))
+            });
+            let wit_c = self.append_witness(prod_quad);
+            let wit_d = self.append_witness(accumulator(&out, num_bits, i));
 
-            left_acc = left_acc * bls_four + left_quad_bls;
-            right_acc = right_acc * bls_four + right_quad_bls;
-            out_acc = out_acc * bls_four + out_quad_bls;
+            let wires = [left_acc, right_acc, wit_c, out_acc];
+            self.append_row(wires, |c| match is_component_xor {
+                true => Constraint::logic_xor(&c),
+                false => Constraint::logic(&c),
+            });
 
-            let wit_a = self.append_witness(left_acc);
-            let wit_b = self.append_witness(right_acc);
-            let wit_c = self.append_witness(prod_quad_bls);
-            let wit_d = self.append_witness(out_acc);
-
-            constraint = constraint.c(wit_c);
-
-            self.append_custom_gate(constraint);
-
-            constraint = constraint.a(wit_a).b(wit_b).d(wit_d);
+            [left_acc, right_acc, out_acc] = [wit_a, wit_b, wit_d];
         }
 
         // pad last output with `0`
         // | an  | bn  | 0   | dn  |
-        let left_acc_wit = constraint.witness(WiredWitness::A);
-        let right_acc_wit = constraint.witness(WiredWitness::B);
-        let d = constraint.witness(WiredWitness::D);
-
-        let constraint =
-            Constraint::new().a(left_acc_wit).b(right_acc_wit).d(d);
-
-        self.append_custom_gate(constraint);
+        self.append_row([left_acc, right_acc, Self::ZERO, out_acc], |c| c);
 
         // Bind the recomposed accumulators to the input witnesses. The loop
         // above constrains the accumulators only among themselves;
@@ -162,14 +125,9 @@ impl Composer {
         // an arbitrary output) for the identical gate layout. Mirrors
         // `component_range`'s closing `assert_equal`, generalised to a
         // canonical truncation to `num_bits` bits.
-        self.bind_logic_accumulators::<BIT_PAIRS>(
-            a,
-            b,
-            left_acc_wit,
-            right_acc_wit,
-        );
+        self.bind_logic_accumulators::<BIT_PAIRS>(a, b, left_acc, right_acc);
 
-        d
+        out_acc
     }
 
     /// Bind the recomposed logic accumulators to the gadget's input witnesses.

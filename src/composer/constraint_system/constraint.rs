@@ -127,6 +127,7 @@ impl Constraint {
     }
 
     /// Return the wired witness in the constraint
+    #[cfg(any(test, feature = "debug"))]
     pub(crate) const fn witness(&self, w: WiredWitness) -> Witness {
         self.witnesses[w as usize]
     }
@@ -198,6 +199,19 @@ impl Constraint {
 
     pub(crate) const fn has_public_input(&self) -> bool {
         self.has_public_input
+    }
+
+    /// The public input, if [`Self::public`] set one.
+    #[inline]
+    pub(crate) fn public_input(&self) -> Option<BlsScalar> {
+        self.has_public_input
+            .then(|| *self.coeff(Selector::PublicInput))
+    }
+
+    /// The witnesses on the wires `a`, `b`, `c` and `d`.
+    #[inline]
+    pub(crate) const fn wires(&self) -> [Witness; Self::WITNESSES] {
+        self.witnesses
     }
 
     pub(crate) fn arithmetic(s: &Self) -> Self {

@@ -399,33 +399,17 @@ impl CommitKey {
 
     /// Computes a single witness for multiple polynomials at the same point, by
     /// taking a random linear combination of the individual witnesses.
-    /// We apply the same optimization mentioned in when computing each witness;
-    /// removing f(z).
+    #[cfg(test)]
     pub(crate) fn compute_aggregate_witness(
         polynomials: &[&Polynomial],
         point: &BlsScalar,
         v_challenge: &BlsScalar,
     ) -> Polynomial {
-        if polynomials.is_empty() {
-            return Polynomial::zero();
-        }
-
-        let max_len = polynomials.iter().map(|poly| poly.len()).max().unwrap();
-        let mut coefficients = vec![BlsScalar::zero(); max_len];
-        let mut power = BlsScalar::one();
-
-        for (index, polynomial) in polynomials.iter().enumerate() {
-            if index != 0 {
-                power *= v_challenge;
-            }
-            for (coefficient, term) in
-                coefficients.iter_mut().zip(polynomial.iter())
-            {
-                *coefficient += *term * power;
-            }
-        }
-
-        Polynomial::from_coefficients_vec(coefficients).ruffini(*point)
+        let terms: Vec<_> = util::powers_of(v_challenge, polynomials.len())
+            .into_iter()
+            .zip(polynomials.iter().copied())
+            .collect();
+        Polynomial::divide_combination(&terms, point).0
     }
 }
 
@@ -443,6 +427,12 @@ pub struct OpeningKey {
     pub(crate) prepared_h: G2Prepared,
     /// 'x' times the above generator of G2, prepared for use in pairings.
     pub(crate) prepared_x_h: G2Prepared,
+    /// Precomputed `blst` Miller-loop line coefficients for `h`.
+    #[cfg(feature = "blst-backend")]
+    pub(crate) blst_lines_h: alloc::boxed::Box<[blst::blst_fp6; 68]>,
+    /// Precomputed `blst` Miller-loop line coefficients for `x_h`.
+    #[cfg(feature = "blst-backend")]
+    pub(crate) blst_lines_x_h: alloc::boxed::Box<[blst::blst_fp6; 68]>,
 }
 
 #[cfg(feature = "rkyv-impl")]
@@ -498,6 +488,10 @@ fn decode_archived_opening_key(
         x_h,
         prepared_h,
         prepared_x_h,
+        #[cfg(feature = "blst-backend")]
+        blst_lines_h: crate::blst_backend::precompute_g2_lines(&h),
+        #[cfg(feature = "blst-backend")]
+        blst_lines_x_h: crate::blst_backend::precompute_g2_lines(&x_h),
     })
 }
 
@@ -629,6 +623,19 @@ impl Serializable<{ G1Affine::SIZE + G2Affine::SIZE * 2 }> for OpeningKey {
 }
 
 impl OpeningKey {
+    /// Returns `true` if `self` and `other` share identical SRS opening
+    /// parameters `(g, h, x_h)`.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.g == other.g && self.h == other.h && self.x_h == other.x_h
+    }
+
+    /// Absorbs `(g, h, x_h)` into a Fiat-Shamir transcript.
+    pub(crate) fn append_to_transcript(&self, transcript: &mut Transcript) {
+        transcript.append_message(b"ok_g", &self.g.to_bytes());
+        transcript.append_message(b"ok_h", &self.h.to_bytes());
+        transcript.append_message(b"ok_x_h", &self.x_h.to_bytes());
+    }
+
     pub(crate) fn try_new(
         g: G1Affine,
         h: G2Affine,
@@ -656,6 +663,10 @@ impl OpeningKey {
             x_h,
             prepared_h,
             prepared_x_h,
+            #[cfg(feature = "blst-backend")]
+            blst_lines_h: crate::blst_backend::precompute_g2_lines(&h),
+            #[cfg(feature = "blst-backend")]
+            blst_lines_x_h: crate::blst_backend::precompute_g2_lines(&x_h),
         })
     }
 

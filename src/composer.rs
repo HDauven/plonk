@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 use core::ops;
 
 use dusk_bls12_381::BlsScalar;
-use hashbrown::HashMap;
 
 use crate::error::Error;
 use crate::runtime::{Runtime, RuntimeEvent};
@@ -21,6 +20,7 @@ mod compress;
 mod constraint_system;
 mod fixed_base;
 mod gate;
+mod jubjub;
 mod logic;
 mod point;
 mod range;
@@ -33,10 +33,12 @@ mod tests;
 pub(crate) mod permutation;
 
 pub use circuit::Circuit;
+#[cfg(any(test, feature = "debug"))]
+pub(crate) use constraint_system::WiredWitness;
 pub use constraint_system::{
     Constraint, TorsionFreeWitnessPoint, Witness, WitnessPoint,
 };
-pub(crate) use constraint_system::{Selector, WireData, WiredWitness};
+pub(crate) use constraint_system::{Selector, WireData};
 pub use gate::Gate;
 pub(crate) use permutation::Permutation;
 
@@ -49,8 +51,8 @@ pub struct Composer {
     /// Constraint system gates
     pub(crate) constraints: Vec<Gate>,
 
-    /// Sparse representation of the public inputs
-    pub(crate) public_inputs: HashMap<usize, BlsScalar>,
+    /// Rows with a public input, in ascending order, and its value
+    pub(crate) public_inputs: Vec<(usize, BlsScalar)>,
 
     /// Witness values
     pub(crate) witnesses: Vec<BlsScalar>,
@@ -60,6 +62,14 @@ pub struct Composer {
 
     /// PLONK runtime controller
     pub(crate) runtime: Runtime,
+
+    /// Fast proving-only mode: skips `Permutation::witness_map` and all
+    /// selectors, storing only the wires of each row.
+    pub(crate) proving_only: bool,
+
+    /// Indices of the witnesses on the wires of each row, populated when
+    /// `proving_only` is true.
+    wire_rows: Vec<[u32; 4]>,
 }
 
 impl ops::Index<Witness> for Composer {
@@ -93,8 +103,24 @@ impl Composer {
     pub const ZERO: Witness = Witness::ZERO;
 
     /// Constraints count
+    #[inline]
     pub fn constraints(&self) -> usize {
-        self.constraints.len()
+        if self.proving_only {
+            self.wire_rows.len()
+        } else {
+            self.constraints.len()
+        }
+    }
+
+    /// Witnesses on the wires of a row
+    #[inline]
+    pub(crate) fn wires(&self, row: usize) -> [Witness; 4] {
+        if self.proving_only {
+            self.wire_rows[row].map(|index| Witness::new(index as usize))
+        } else {
+            let Gate { a, b, c, d, .. } = self.constraints[row];
+            [a, b, c, d]
+        }
     }
 
     /// Create a [`Composer`] instance from a compressed circuit
@@ -106,11 +132,14 @@ impl Composer {
     }
 
     /// Allocate a witness value into the composer and return its index.
+    #[inline]
     fn append_witness_internal(&mut self, witness: BlsScalar) -> Witness {
         let n = self.witnesses.len();
 
-        // Get a new Witness from the permutation
-        self.perm.new_witness();
+        // Get a new Witness from the permutation when compiling/testing.
+        if !self.proving_only {
+            self.perm.new_witness();
+        }
 
         // Bind the allocated witness
         self.witnesses.push(witness);
@@ -118,14 +147,58 @@ impl Composer {
         Witness::new(n)
     }
 
-    /// Append a new width-4 gate/constraint.
-    fn append_custom_gate_internal(&mut self, constraint: Constraint) {
-        let n = self.constraints.len();
+    /// Appends the row of a gate in proving-only mode.
+    #[inline]
+    fn append_wires(
+        &mut self,
+        wires: [Witness; 4],
+        public_input: Option<BlsScalar>,
+    ) {
+        let len = self.witnesses.len().min(u32::MAX as usize);
+        assert!(wires.iter().all(|wire| wire.index() < len));
+        if let Some(public_input) = public_input {
+            self.public_inputs
+                .push((self.wire_rows.len(), public_input));
+        }
+        self.wire_rows.push(wires.map(|wire| wire.index() as u32));
+    }
 
-        let a = constraint.witness(WiredWitness::A);
-        let b = constraint.witness(WiredWitness::B);
-        let c = constraint.witness(WiredWitness::C);
-        let d = constraint.witness(WiredWitness::D);
+    /// Appends a gate on the wires `a`, `b`, `c` and `d`. `complete` adds its
+    /// selectors, which proving does without.
+    #[inline(always)]
+    fn append_row(
+        &mut self,
+        wires: [Witness; 4],
+        complete: impl FnOnce(Constraint) -> Constraint,
+    ) {
+        if self.proving_only {
+            return self.append_wires(wires, None);
+        }
+        let [a, b, c, d] = wires;
+        let constraint = Constraint::new().a(a).b(b).c(c).d(d);
+        self.append_custom_gate(complete(constraint));
+    }
+
+    /// [`Self::append_row`] for an arithmetic gate.
+    #[inline(always)]
+    fn append_arithmetic_row(
+        &mut self,
+        wires: [Witness; 4],
+        complete: impl FnOnce(Constraint) -> Constraint,
+    ) {
+        self.append_row(wires, |c| Constraint::arithmetic(&complete(c)));
+    }
+
+    /// Append a new width-4 gate/constraint.
+    fn append_custom_gate_internal(&mut self, constraint: &Constraint) {
+        let [a, b, c, d] = constraint.wires();
+        let public_input = constraint.public_input();
+
+        if self.proving_only {
+            return self.append_wires([a, b, c, d], public_input);
+        }
+
+        let n = self.constraints.len();
 
         let q_m = *constraint.coeff(Selector::Multiplication);
         let q_l = *constraint.coeff(Selector::Left);
@@ -161,10 +234,8 @@ impl Composer {
 
         self.constraints.push(gate);
 
-        if constraint.has_public_input() {
-            let pi = *constraint.coeff(Selector::PublicInput);
-
-            self.public_inputs.insert(n, pi);
+        if let Some(public_input) = public_input {
+            self.public_inputs.push((n, public_input));
         }
 
         self.perm.add_witnesses_to_map(a, b, c, d, n);
@@ -197,10 +268,47 @@ impl Composer {
     pub(crate) fn uninitialized() -> Self {
         Self {
             constraints: Vec::new(),
-            public_inputs: HashMap::new(),
+            public_inputs: Vec::new(),
             witnesses: Vec::new(),
             perm: Permutation::new(),
             runtime: Runtime::new(),
+            proving_only: false,
+            wire_rows: Vec::new(),
+        }
+    }
+
+    /// Initialize a proving-only constraint system preallocated for
+    /// `expected_constraints` rows, skipping compile-only permutation maps and
+    /// selector storage.
+    pub(crate) fn initialized_for_proving(expected_constraints: usize) -> Self {
+        #[cfg(feature = "debug")]
+        {
+            let _ = expected_constraints;
+            Self::initialized()
+        }
+        #[cfg(not(feature = "debug"))]
+        {
+            let mut slf = Self {
+                constraints: Vec::new(),
+                public_inputs: Vec::new(),
+                witnesses: Vec::with_capacity(
+                    expected_constraints.saturating_mul(2).max(16),
+                ),
+                perm: Permutation::new(),
+                runtime: Runtime::new(),
+                proving_only: true,
+                wire_rows: Vec::with_capacity(expected_constraints),
+            };
+
+            let zero = slf.append_witness(0);
+            let one = slf.append_witness(1);
+
+            slf.assert_equal_constant(zero, 0, None);
+            slf.assert_equal_constant(one, 1, None);
+
+            slf.append_dummy_gates();
+
+            slf
         }
     }
 
@@ -275,7 +383,7 @@ impl Composer {
             c: constraint,
         });
 
-        self.append_custom_gate_internal(constraint)
+        self.append_custom_gate_internal(&constraint)
     }
 
     /// Append a new width-4 gate/constraint.
@@ -283,6 +391,9 @@ impl Composer {
     /// The constraint added will enforce the following:
     /// `q_M · a · b  + q_L · a + q_R · b + q_O · o + q_F · d + q_C + PI = 0`.
     pub fn append_gate(&mut self, constraint: Constraint) {
+        if self.proving_only {
+            return self.append_custom_gate_internal(&constraint);
+        }
         let constraint = Constraint::arithmetic(&constraint);
 
         self.append_custom_gate(constraint)
@@ -316,33 +427,13 @@ impl Composer {
         &mut self,
         mut s: Constraint,
     ) -> Option<Witness> {
-        let a = s.witness(WiredWitness::A);
-        let b = s.witness(WiredWitness::B);
-        let d = s.witness(WiredWitness::D);
-
-        let a = self[a];
-        let b = self[b];
-        let d = self[d];
-
-        let qm = s.coeff(Selector::Multiplication);
-        let ql = s.coeff(Selector::Left);
-        let qr = s.coeff(Selector::Right);
-        let qf = s.coeff(Selector::Fourth);
-        let qc = s.coeff(Selector::Constant);
-        let pi = s.coeff(Selector::PublicInput);
-
-        let x = qm * a * b + ql * a + qr * b + qf * d + qc + pi;
-
+        let x = self.evaluate_inputs(&s);
         let y = s.coeff(Selector::Output);
 
         // Invert is an expensive operation; in most cases, `q_O` is going to be
         // either 1 or -1, so we can optimize these
         let c = {
-            const ONE: BlsScalar = BlsScalar::one();
-
-            // Can't use a match pattern here since `BlsScalar` doesn't derive
-            // `PartialEq`
-            if y == &ONE {
+            if y == &BlsScalar::one() {
                 Some(-x)
             } else if y == &MINUS_ONE {
                 Some(x)
@@ -358,6 +449,39 @@ impl Composer {
         self.append_gate(s);
 
         output
+    }
+
+    /// Returns `q_M·a·b + q_L·a + q_R·b + q_F·d + q_C + PI`.
+    fn evaluate_inputs(&self, s: &Constraint) -> BlsScalar {
+        // Selectors are public, so this may branch on them.
+        let is = |selector: &BlsScalar, value: &BlsScalar| {
+            selector.internal_repr() == value.internal_repr()
+        };
+        const ZERO: BlsScalar = BlsScalar::zero();
+        const ONE: BlsScalar = BlsScalar::one();
+
+        let [a, b, _, d] = s.wires().map(|wire| self[wire]);
+        let mut x = *s.coeff(Selector::Constant);
+        if let Some(public_input) = s.public_input() {
+            x += public_input;
+        }
+        let mut add_term = |selector: &BlsScalar, value: &BlsScalar| {
+            if is(selector, &ONE) {
+                x += value;
+            } else if is(selector, &MINUS_ONE) {
+                x -= value;
+            } else if !is(selector, &ZERO) {
+                x += selector * value;
+            }
+        };
+        let q_m = s.coeff(Selector::Multiplication);
+        if !is(q_m, &ZERO) {
+            add_term(q_m, &(a * b));
+        }
+        add_term(s.coeff(Selector::Left), &a);
+        add_term(s.coeff(Selector::Right), &b);
+        add_term(s.coeff(Selector::Fourth), &d);
+        x
     }
 
     /// Constrain a scalar into the circuit description and return an allocated
@@ -381,21 +505,23 @@ impl Composer {
         let public = public.into();
         let witness = self.append_witness(public);
 
-        let constraint = Constraint::new()
-            .left(-BlsScalar::one())
-            .a(witness)
-            .public(public);
-        self.append_gate(constraint);
+        let wires = [witness, Self::ZERO, Self::ZERO, Self::ZERO];
+        if self.proving_only {
+            self.append_wires(wires, Some(public));
+        } else {
+            self.append_arithmetic_row(wires, |c| {
+                c.left(-BlsScalar::one()).public(public)
+            });
+        }
 
         witness
     }
 
     /// Asserts `a == b` by appending a gate
     pub fn assert_equal(&mut self, a: Witness, b: Witness) {
-        let constraint =
-            Constraint::new().left(1).right(-BlsScalar::one()).a(a).b(b);
-
-        self.append_gate(constraint);
+        self.append_arithmetic_row([a, b, Self::ZERO, Self::ZERO], |c| {
+            c.left(1).right(-BlsScalar::one())
+        });
     }
 
     /// Constrain `a` to be equal to `constant + pi`.
@@ -407,15 +533,14 @@ impl Composer {
         constant: C,
         public: Option<BlsScalar>,
     ) {
-        let constant = constant.into();
-        let constraint = Constraint::new()
-            .left(-BlsScalar::one())
-            .a(a)
-            .constant(constant);
-        let constraint =
-            public.map(|p| constraint.public(p)).unwrap_or(constraint);
-
-        self.append_gate(constraint);
+        let wires = [a, Self::ZERO, Self::ZERO, Self::ZERO];
+        if self.proving_only {
+            return self.append_wires(wires, public);
+        }
+        self.append_arithmetic_row(wires, |c| {
+            let c = c.left(-BlsScalar::one()).constant(constant);
+            public.map_or(c, |public| c.public(public))
+        });
     }
 
     /// Evaluate and return `o` by appending a new constraint into the circuit.
@@ -423,10 +548,7 @@ impl Composer {
     /// Set `q_O = (-1)` and override the output of the constraint with:
     /// `c := q_L · a + q_R · b + q_F · d + q_C + PI`
     pub fn gate_add(&mut self, s: Constraint) -> Witness {
-        let s = Constraint::arithmetic(&s).output(-BlsScalar::one());
-
-        self.append_evaluated_output(s)
-            .expect("output selector is -1")
+        self.append_output(s)
     }
 
     /// Evaluate and return `c` by appending a new constraint into the circuit.
@@ -434,10 +556,42 @@ impl Composer {
     /// Set `q_O = (-1)` and override the output of the constraint with:
     /// `c := q_M · a · b + q_F · d + q_C + PI`
     pub fn gate_mul(&mut self, s: Constraint) -> Witness {
-        let s = Constraint::arithmetic(&s).output(-BlsScalar::one());
+        self.append_output(s)
+    }
 
-        self.append_evaluated_output(s)
-            .expect("output selector is -1")
+    /// Allocates `c` with the value that satisfies the gate for `q_O = -1`, and
+    /// appends the gate.
+    fn append_output(&mut self, s: Constraint) -> Witness {
+        let output = self.evaluate_inputs(&s);
+        let output = self.append_witness(output);
+        self.append_gate(s.output(MINUS_ONE).c(output));
+
+        output
+    }
+
+    /// Fast proving-only circuit execution used by [`crate::compiler::Prover`].
+    pub(crate) fn prove_fast<C>(
+        constraints: usize,
+        circuit: &C,
+    ) -> Result<Self, Error>
+    where
+        C: Circuit,
+    {
+        let mut composer = Self::initialized_for_proving(constraints);
+
+        circuit.circuit(&mut composer)?;
+
+        let description_size = composer.constraints();
+        if description_size != constraints {
+            return Err(Error::InvalidCircuitSize(
+                description_size,
+                constraints,
+            ));
+        }
+
+        composer.runtime().event(RuntimeEvent::ProofFinished);
+
+        Ok(composer)
     }
 
     /// Prove a circuit with a composer initialized with dummy gates
@@ -465,20 +619,20 @@ impl Composer {
     }
 
     pub(crate) fn public_input_indexes(&self) -> Vec<usize> {
-        let mut public_input_indexes: Vec<_> =
-            self.public_inputs.keys().copied().collect();
+        self.public_inputs.iter().map(|(row, _)| *row).collect()
+    }
 
-        public_input_indexes.as_mut_slice().sort();
-
-        public_input_indexes
+    /// Public input of a row
+    pub(crate) fn public_input(&self, row: usize) -> Option<BlsScalar> {
+        self.public_inputs
+            .binary_search_by_key(&row, |(row, _)| *row)
+            .ok()
+            .map(|i| self.public_inputs[i].1)
     }
 
     #[cfg(test)]
     pub(crate) fn public_inputs(&self) -> Vec<BlsScalar> {
-        self.public_input_indexes()
-            .iter()
-            .filter_map(|idx| self.public_inputs.get(idx).copied())
-            .collect()
+        self.public_inputs.iter().map(|(_, pi)| *pi).collect()
     }
 
     pub(crate) fn dense_public_inputs(

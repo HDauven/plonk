@@ -7,14 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add the `blst-backend` feature, which runs G1, G2 and pairing arithmetic on `blst`
+- Add `Verifier::verify_batch` and `Verifier::verify_batch_with_version`
+- Add `BatchVerifier`, which verifies proofs of different circuits together
+- Add `Error::IncompatibleOpeningKey`
+
 ### Changed
 
+- Use AVX-IFMA and AVX-512 IFMA in proving and verification on `x86_64` CPUs that support them
+- Commit through precomputed tables in `Prover::prove` with `blst-backend`, which the first and the 17th proof of a `Prover` build
+- Optimize `Verifier::verify`
+- Optimize circuit synthesis in `Prover::prove`
+- Enable `blst-backend` by default, which compiles C and assembly; build with `--no-default-features --features std` for a pure-Rust crate
+- Share the keys and tables of a `Prover` between its clones when `std` is enabled
+- Build the quotient tables of a `Prover` in its first proof instead of in `Compiler::compile` and `Prover::try_from_bytes`
+- Optimize linearization, permutation vector construction, and opening rounds in `Prover::prove` [#1030]
+- Fuse quotient polynomial evaluation and hoist widget challenges in `Prover::prove` [#1029]
+- Optimize FFT transforms and polynomial evaluation in `Prover::prove` [#1028]
 - Replace `PublicParameters::from_slice_unchecked` with the checked, fallible `PublicParameters::from_raw_var_bytes` [#1021]
 - Reject raw commitment-key points with flag bytes above 1 in
   `Prover::try_from_bytes` [#1021]
 - Validate large raw commitment keys in parallel in `Prover::try_from_bytes`
   when `std` is enabled [#1021]
 - Parallelize construction of the verifier pairing inputs with Rayon when `std` is enabled, retaining the serial `no_std` path [#1001]
+
+### Fixed
+
+- Fix `Prover::prove` failing to produce a valid proof for four-row circuits when the linear and quadratic permutation blinders are zero and the constant blinder is nonzero [#1030]
 
 ## [0.24.0] - 2026-10-08
 
@@ -848,6 +869,9 @@ is necessary since `rkyv/validation` was required as a bound.
 - Proof system module.
 
 <!-- ISSUES -->
+[#1030]: https://github.com/dusk-network/plonk/issues/1030
+[#1029]: https://github.com/dusk-network/plonk/issues/1029
+[#1028]: https://github.com/dusk-network/plonk/issues/1028
 [#1021]: https://github.com/dusk-network/plonk/issues/1021
 [#1011]: https://github.com/dusk-network/plonk/issues/1011
 [#1006]: https://github.com/dusk-network/plonk/issues/1006

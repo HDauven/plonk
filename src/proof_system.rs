@@ -13,8 +13,10 @@ pub(crate) mod widget;
 
 cfg_if::cfg_if!(
     if #[cfg(feature = "alloc")] {
+        #[cfg(any(test, not(feature = "std")))]
         pub(crate) mod quotient_poly;
         pub(crate) mod preprocess;
+        pub(crate) mod verifier_msm;
 
         pub(crate) use widget::alloc::ProverKey;
         pub(crate) use widget::VerifierKey;

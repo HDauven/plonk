@@ -7,13 +7,18 @@
 use alloc::vec::Vec;
 
 use dusk_bls12_381::BlsScalar;
-#[cfg(feature = "std")]
-use rayon::prelude::*;
 
 use crate::error::Error;
 use crate::fft::{EvaluationDomain, Polynomial};
 use crate::proof_system::ProverKey;
-use crate::util::batch_inversion;
+use crate::proof_system::widget::ecc::curve_addition::proverkey::CurveAddChallenges;
+use crate::proof_system::widget::ecc::scalar_mul::fixed_base::proverkey::FixedBaseChallenges;
+use crate::proof_system::widget::logic::proverkey::LogicChallenges;
+use crate::proof_system::widget::permutation::proverkey::PermutationChallenges;
+use crate::proof_system::widget::range::proverkey::RangeChallenges;
+use crate::util::batch_inversion_with_scratch;
+
+const QUOTIENT_EVAL_CHUNK_SIZE: usize = 512;
 
 /// Computes the Quotient [`Polynomial`] given the [`EvaluationDomain`], a
 /// [`ProverKey`] and some other info.
@@ -47,16 +52,18 @@ pub(crate) fn compute(
         BlsScalar,
     ),
 ) -> Result<Polynomial, Error> {
-    let [
-        mut z_eval_8n,
-        mut a_eval_8n,
-        mut b_eval_8n,
-        c_eval_8n,
-        mut d_eval_8n,
-    ] = compute_coset_evaluations(
-        quotient_domain,
-        [z_poly, a_poly, b_poly, c_poly, d_poly],
-    );
+    let fft_roots = quotient_domain.precompute_fft_roots();
+    let evaluate = |polynomial: &Polynomial| {
+        quotient_domain.coset_fft_with_roots(polynomial, &fft_roots)
+    };
+    let mut z_eval_8n = evaluate(z_poly);
+    let mut a_eval_8n = evaluate(a_poly);
+    let mut b_eval_8n = evaluate(b_poly);
+    let c_eval_8n = evaluate(c_poly);
+    let mut d_eval_8n = evaluate(d_poly);
+    let public_eval_8n =
+        (!public_inputs_poly.is_zero()).then(|| evaluate(public_inputs_poly));
+    drop(fft_roots);
 
     for i in 0..8 {
         z_eval_8n.push(z_eval_8n[i]);
@@ -66,42 +73,143 @@ pub(crate) fn compute(
         d_eval_8n.push(d_eval_8n[i]);
     }
 
-    let t_1 = compute_circuit_satisfiability_equation(
-        quotient_domain,
-        (
-            range_challenge,
-            logic_challenge,
-            fixed_base_challenge,
-            var_base_challenge,
-        ),
-        prover_key,
-        (&a_eval_8n, &b_eval_8n, &c_eval_8n, &d_eval_8n),
-        public_inputs_poly,
-    );
+    let range_challenges = RangeChallenges::new(range_challenge);
+    let logic_challenges = LogicChallenges::new(logic_challenge);
+    let fixed_challenges = FixedBaseChallenges::new(fixed_base_challenge);
+    let var_challenges = CurveAddChallenges::new(var_base_challenge);
+    let perm_challenges = PermutationChallenges::new(alpha, beta, gamma);
 
-    let t_2 = compute_permutation_checks(
-        quotient_domain,
-        prover_key,
-        (&a_eval_8n, &b_eval_8n, &c_eval_8n, &d_eval_8n),
-        &z_eval_8n,
-        (alpha, beta, gamma),
-    );
+    // The quotient domain has size 8n, while L1 is defined over the n-sized
+    // proving domain: L1(x) = (x^n - 1) / (n * (x - 1)).
+    let proving_domain_size_inv =
+        quotient_domain.size_inv * BlsScalar::from(8u64);
+    let l1_alpha_sq_scale = proving_domain_size_inv * alpha.square();
 
-    #[cfg(not(feature = "std"))]
-    let range = 0..quotient_domain.size();
+    let linear_evals = &prover_key.permutation.linear_evaluations.evals;
+    let v_h_evals = &prover_key.v_h_coset_8n().evals;
+    let public_eval_slice = public_eval_8n.as_deref();
 
-    #[cfg(feature = "std")]
-    let range = (0..quotient_domain.size()).into_par_iter();
+    let domain_size = quotient_domain.size();
+    let mut quotient = vec![BlsScalar::zero(); domain_size];
 
-    let quotient: Vec<_> = range
-        .map(|i| {
-            let numerator = t_1[i] + t_2[i];
-            numerator * vanishing_coset_inverses[i & 7]
-        })
-        .collect();
+    let process_chunk = |chunk_idx: usize,
+                         out_chunk: &mut [BlsScalar],
+                         denom: &mut Vec<BlsScalar>,
+                         prod: &mut Vec<BlsScalar>| {
+        let start = chunk_idx * QUOTIENT_EVAL_CHUNK_SIZE;
+        let len = out_chunk.len();
 
-    let coset = quotient_domain.coset_ifft(&quotient);
-    let quotient_poly = Polynomial::from_coefficients_vec(coset);
+        denom.clear();
+        denom.extend(
+            linear_evals[start..start + len]
+                .iter()
+                .map(|evaluation| *evaluation - BlsScalar::one()),
+        );
+        batch_inversion_with_scratch(denom, prod);
+
+        for (offset, (slot, denom_inv)) in
+            out_chunk.iter_mut().zip(denom.iter()).enumerate()
+        {
+            let i = start + offset;
+            let a = &a_eval_8n[i];
+            let b = &b_eval_8n[i];
+            let c = &c_eval_8n[i];
+            let d = &d_eval_8n[i];
+            let a_w = &a_eval_8n[i + 8];
+            let b_w = &b_eval_8n[i + 8];
+            let d_w = &d_eval_8n[i + 8];
+
+            let t_arith =
+                prover_key.arithmetic.compute_quotient_i(i, a, b, c, d);
+            let t_range = prover_key.range.compute_quotient_i_with_challenges(
+                i,
+                &range_challenges,
+                a,
+                b,
+                c,
+                d,
+                d_w,
+            );
+            let t_logic = prover_key.logic.compute_quotient_i_with_challenges(
+                i,
+                &logic_challenges,
+                a,
+                a_w,
+                b,
+                b_w,
+                c,
+                d,
+                d_w,
+            );
+            let t_fixed =
+                prover_key.fixed_base.compute_quotient_i_with_challenges(
+                    i,
+                    &fixed_challenges,
+                    a,
+                    a_w,
+                    b,
+                    b_w,
+                    c,
+                    d,
+                    d_w,
+                );
+            let t_var =
+                prover_key.variable_base.compute_quotient_i_with_challenges(
+                    i,
+                    &var_challenges,
+                    a,
+                    a_w,
+                    b,
+                    b_w,
+                    c,
+                    d,
+                    d_w,
+                );
+
+            let mut t_1 = t_arith + t_range + t_logic + t_fixed + t_var;
+            if let Some(pi_evals) = public_eval_slice {
+                t_1 += &pi_evals[i];
+            }
+
+            let l1_alpha_sq = *denom_inv * v_h_evals[i] * l1_alpha_sq_scale;
+            let t_2 =
+                prover_key.permutation.compute_quotient_i_with_challenges(
+                    i,
+                    a,
+                    b,
+                    c,
+                    d,
+                    &z_eval_8n[i],
+                    &z_eval_8n[i + 8],
+                    &l1_alpha_sq,
+                    &perm_challenges,
+                );
+
+            *slot = (t_1 + t_2) * vanishing_coset_inverses[i & 7];
+        }
+    };
+
+    let scratch_cap = domain_size.min(QUOTIENT_EVAL_CHUNK_SIZE);
+
+    let mut denom = Vec::with_capacity(scratch_cap);
+    let mut prod = Vec::with_capacity(scratch_cap);
+    for (chunk_idx, out_chunk) in
+        quotient.chunks_mut(QUOTIENT_EVAL_CHUNK_SIZE).enumerate()
+    {
+        process_chunk(chunk_idx, out_chunk, &mut denom, &mut prod);
+    }
+
+    drop((
+        z_eval_8n,
+        a_eval_8n,
+        b_eval_8n,
+        c_eval_8n,
+        d_eval_8n,
+        public_eval_8n,
+    ));
+
+    quotient_domain.coset_ifft_in_place(&mut quotient);
+    let quotient_poly = Polynomial::from_coefficients_vec(quotient);
 
     // A satisfied assignment yields a numerator divisible by the vanishing
     // polynomial of the domain, and the quotient's degree is bounded by the
@@ -134,217 +242,4 @@ pub(crate) fn compute(
     }
 
     Ok(quotient_poly)
-}
-
-fn compute_coset_evaluations(
-    domain: &EvaluationDomain,
-    polynomials: [&Polynomial; 5],
-) -> [Vec<BlsScalar>; 5] {
-    #[cfg(not(feature = "std"))]
-    let evaluations = polynomials.map(|poly| domain.coset_fft(poly));
-
-    #[cfg(feature = "std")]
-    let evaluations = {
-        let mut evaluations: [Vec<BlsScalar>; 5] = Default::default();
-        evaluations
-            .par_iter_mut()
-            .zip(&polynomials[..])
-            .for_each(|(slot, poly)| *slot = domain.coset_fft(poly));
-        evaluations
-    };
-
-    evaluations
-}
-
-// Ensures that the circuit is satisfied
-fn compute_circuit_satisfiability_equation(
-    quotient_domain: &EvaluationDomain,
-    (
-        range_challenge,
-        logic_challenge,
-        fixed_base_challenge,
-        var_base_challenge,
-    ): (&BlsScalar, &BlsScalar, &BlsScalar, &BlsScalar),
-    prover_key: &ProverKey,
-    (a_eval_8n, b_eval_8n, c_eval_8n, d_eval_8n): (
-        &[BlsScalar],
-        &[BlsScalar],
-        &[BlsScalar],
-        &[BlsScalar],
-    ),
-    pi_poly: &Polynomial,
-) -> Vec<BlsScalar> {
-    let public_eval_8n = quotient_domain.coset_fft(pi_poly);
-
-    #[cfg(not(feature = "std"))]
-    let range = 0..quotient_domain.size();
-
-    #[cfg(feature = "std")]
-    let range = (0..quotient_domain.size()).into_par_iter();
-
-    let t: Vec<_> = range
-        .map(|i| {
-            let a = &a_eval_8n[i];
-            let b = &b_eval_8n[i];
-            let c = &c_eval_8n[i];
-            let d = &d_eval_8n[i];
-            let a_w = &a_eval_8n[i + 8];
-            let b_w = &b_eval_8n[i + 8];
-            let d_w = &d_eval_8n[i + 8];
-            let pi = &public_eval_8n[i];
-
-            let t_arith =
-                prover_key.arithmetic.compute_quotient_i(i, a, b, c, d);
-
-            let t_range = prover_key.range.compute_quotient_i(
-                i,
-                range_challenge,
-                a,
-                b,
-                c,
-                d,
-                d_w,
-            );
-
-            let t_logic = prover_key.logic.compute_quotient_i(
-                i,
-                logic_challenge,
-                a,
-                a_w,
-                b,
-                b_w,
-                c,
-                d,
-                d_w,
-            );
-
-            let t_fixed = prover_key.fixed_base.compute_quotient_i(
-                i,
-                fixed_base_challenge,
-                a,
-                a_w,
-                b,
-                b_w,
-                c,
-                d,
-                d_w,
-            );
-
-            let t_var = prover_key.variable_base.compute_quotient_i(
-                i,
-                var_base_challenge,
-                a,
-                a_w,
-                b,
-                b_w,
-                c,
-                d,
-                d_w,
-            );
-
-            // Multiplication by selectors and challenges
-            // has already been done
-            t_arith + t_range + t_logic + t_fixed + t_var + pi
-        })
-        .collect();
-    t
-}
-
-fn compute_permutation_checks(
-    quotient_domain: &EvaluationDomain,
-    prover_key: &ProverKey,
-    (a_eval_8n, b_eval_8n, c_eval_8n, d_eval_8n): (
-        &[BlsScalar],
-        &[BlsScalar],
-        &[BlsScalar],
-        &[BlsScalar],
-    ),
-    z_eval_8n: &[BlsScalar],
-    (alpha, beta, gamma): (&BlsScalar, &BlsScalar, &BlsScalar),
-) -> Vec<BlsScalar> {
-    let l1_alpha_sq = alpha.square();
-    let mut first_lagrange_coset_evaluations: Vec<_> = prover_key
-        .permutation
-        .linear_evaluations
-        .evals
-        .iter()
-        .map(|evaluation| *evaluation - BlsScalar::one())
-        .collect();
-    batch_inversion(&mut first_lagrange_coset_evaluations);
-
-    // The quotient domain has size 8n, while L1 is defined over the n-sized
-    // proving domain: L1(x) = (x^n - 1) / (n * (x - 1)).
-    let proving_domain_size_inv =
-        quotient_domain.size_inv * BlsScalar::from(8u64);
-    first_lagrange_coset_evaluations
-        .iter_mut()
-        .zip(&prover_key.v_h_coset_8n().evals)
-        .for_each(|(denominator_inv, vanishing)| {
-            *denominator_inv *= vanishing * proving_domain_size_inv;
-        });
-
-    #[cfg(not(feature = "std"))]
-    let range = 0..quotient_domain.size();
-
-    #[cfg(feature = "std")]
-    let range = (0..quotient_domain.size()).into_par_iter();
-
-    let t: Vec<_> = range
-        .map(|i| {
-            prover_key.permutation.compute_quotient_i(
-                i,
-                &a_eval_8n[i],
-                &b_eval_8n[i],
-                &c_eval_8n[i],
-                &d_eval_8n[i],
-                &z_eval_8n[i],
-                &z_eval_8n[i + 8],
-                alpha,
-                &(first_lagrange_coset_evaluations[i] * l1_alpha_sq),
-                beta,
-                gamma,
-            )
-        })
-        .collect();
-    t
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn coset_evaluations_preserve_input_order_across_nested_rayon_pools() {
-        let domain = EvaluationDomain::new(1 << 12).unwrap();
-        let polynomials = core::array::from_fn(|index| {
-            Polynomial::from_coefficients_vec(
-                (0..domain.size())
-                    .map(|coefficient| {
-                        BlsScalar::from(
-                            (index * domain.size() + coefficient + 1) as u64,
-                        )
-                    })
-                    .collect(),
-            )
-        });
-        let reference_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .unwrap();
-        let expected = reference_pool.install(|| {
-            polynomials.each_ref().map(|poly| domain.coset_fft(poly))
-        });
-
-        for threads in [8, 9] {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
-            let actual = pool.install(|| {
-                compute_coset_evaluations(&domain, polynomials.each_ref())
-            });
-
-            assert_eq!(actual, expected, "failed with {threads} threads");
-        }
-    }
 }

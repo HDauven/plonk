@@ -29,6 +29,29 @@ pub(crate) fn all_parallel<T: Sync>(
     items.iter().all(check)
 }
 
+/// The value of `cell`, which the first caller fills by running `build` on a
+/// thread pool of its own.
+///
+/// `build` must not use the caller's pool: a worker that waits for its share of
+/// the build runs other jobs in the meantime, such as another proof that needs
+/// this cell, and would then wait for itself.
+#[cfg(feature = "std")]
+pub(crate) fn get_or_build<T: Send + Sync>(
+    cell: &std::sync::OnceLock<T>,
+    build: impl FnOnce() -> T + Send,
+) -> &T {
+    cell.get_or_init(|| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads())
+            .build();
+        // Without threads there are no other jobs either.
+        let Ok(pool) = pool else { return build() };
+        // Calling `install` from a worker would run other jobs as well.
+        std::thread::scope(|scope| scope.spawn(|| pool.install(build)).join())
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 /// Returns a vector of BlsScalars of increasing powers of x from x^0 to x^d.
 pub(crate) fn powers_of(
     scalar: &BlsScalar,
@@ -81,12 +104,21 @@ pub(crate) fn slow_multiscalar_mul_single_base(
 use core::ops::MulAssign;
 
 pub fn batch_inversion(v: &mut [BlsScalar]) {
+    let mut prod = Vec::with_capacity(v.len());
+    batch_inversion_with_scratch(v, &mut prod);
+}
+
+pub(crate) fn batch_inversion_with_scratch(
+    v: &mut [BlsScalar],
+    prod: &mut Vec<BlsScalar>,
+) {
     // Montgomery’s Trick and Fast Implementation of Masked AES
     // Genelle, Prouff and Quisquater
     // Section 3.2
 
     // First pass: compute [a, ab, abc, ...]
-    let mut prod = Vec::with_capacity(v.len());
+    prod.clear();
+    prod.reserve(v.len());
     let mut tmp = BlsScalar::one();
     for f in v.iter().filter(|f| f != &&BlsScalar::zero()) {
         tmp.mul_assign(f);
@@ -94,7 +126,14 @@ pub fn batch_inversion(v: &mut [BlsScalar]) {
     }
 
     // Invert `tmp`.
-    tmp = tmp.invert().unwrap(); // Guaranteed to be nonzero.
+    #[cfg(feature = "blst-backend")]
+    {
+        tmp = crate::blst_backend::fr_invert_nonzero(&tmp);
+    }
+    #[cfg(not(feature = "blst-backend"))]
+    {
+        tmp = tmp.invert().unwrap(); // Guaranteed to be nonzero.
+    }
 
     // Second pass: iterate backwards to compute inverses
     for (f, s) in v
@@ -104,7 +143,13 @@ pub fn batch_inversion(v: &mut [BlsScalar]) {
         // Ignore normalized elements
         .filter(|f| f != &&BlsScalar::zero())
         // Backwards, skip last element, fill in one for last term.
-        .zip(prod.into_iter().rev().skip(1).chain(Some(BlsScalar::one())))
+        .zip(
+            prod.iter()
+                .rev()
+                .skip(1)
+                .copied()
+                .chain(Some(BlsScalar::one())),
+        )
     {
         // tmp := tmp * f; f := tmp * s = 1/f
         let new_tmp = tmp * *f;
@@ -156,6 +201,47 @@ mod test {
 
         assert_eq!(scalar, BlsScalar::one());
         assert_eq!(rng.fills, 2);
+    }
+
+    /// Three workers: one builds the cell and waits for a share that the second
+    /// one took, while the third is busy and has jobs queued that need the
+    /// cell.
+    #[cfg(feature = "std")]
+    #[test]
+    fn building_a_cell_does_not_run_jobs_that_wait_for_it() {
+        use std::sync::OnceLock;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let (done, finished) = channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .build()
+                .unwrap();
+            let cell = OnceLock::new();
+            let get = || {
+                get_or_build(&cell, || {
+                    rayon::join(|| sleep(20), || sleep(60));
+                    7
+                })
+            };
+            pool.scope(|scope| {
+                scope.spawn(|scope| {
+                    sleep(5);
+                    for _ in 0..4 {
+                        scope.spawn(|_| assert_eq!(*get(), 7));
+                    }
+                    sleep(100);
+                });
+                assert_eq!(*get(), 7);
+            });
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a worker waits for the cell that it is building");
     }
 
     #[test]

@@ -29,11 +29,14 @@
 //! - Zachary J. Williamson (Aztec Protocol)
 //! - Oana Ciobotaru
 //!
-//! This crate contains a pure-rust implementation done by the
+//! This crate contains a Rust implementation done by the
 //! [Dusk team](dusk.network) of this algorithm using as a reference
 //! implementation this one done by the creators of the protocol:
 //!
 //! <https://github.com/AztecProtocol/barretenberg/tree/master/cpp/src/barretenberg/plonk/>
+//!
+//! The default `blst-backend` feature adds `blst`'s C and assembly. Builds
+//! without it are pure Rust.
 
 // Bitshift/Bitwise ops are allowed to gain performance.
 #![allow(clippy::suspicious_arithmetic_impl)]
@@ -62,17 +65,29 @@ if #[cfg(feature = "alloc")] {
     #[cfg_attr(not(feature = "std"), macro_use)]
     extern crate alloc;
 
+    #[cfg(test)]
     mod bit_iterator;
     mod compiler;
     mod composer;
+    pub(crate) mod fast_fr;
+    #[cfg(feature = "std")]
+    mod fr_fft;
+    #[cfg(feature = "std")]
+    mod fr_poly;
+    #[cfg(feature = "std")]
+    mod fr_vector;
     mod runtime;
     mod util;
     mod transcript;
 
 });
 
+#[cfg(feature = "blst-backend")]
+pub(crate) mod blst_backend;
 #[cfg(feature = "debug")]
 pub(crate) mod debugger;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod simd;
 
 #[cfg(feature = "rkyv-impl")]
 mod archive;

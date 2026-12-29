@@ -19,11 +19,26 @@ use crate::compiler::prover::linearization_poly::ProofEvaluations;
 use crate::error::Error;
 use crate::fft::{EvaluationDomain, Polynomial};
 use crate::proof_system::proof::Proof;
-use crate::proof_system::{
-    ProverKey, VerifierKey, linearization_poly, quotient_poly,
-};
+#[cfg(not(feature = "std"))]
+use crate::proof_system::quotient_poly;
+use crate::proof_system::{ProverKey, VerifierKey, linearization_poly};
 use crate::transcript::TranscriptProtocol;
+#[cfg(not(feature = "std"))]
 use crate::util::batch_inversion;
+
+#[cfg(feature = "std")]
+mod permutation;
+#[cfg(feature = "std")]
+mod quotient;
+
+/// Immutable prover state shared by every clone of a [`Prover`].
+///
+/// Targets without `std` may lack the atomics `Arc` needs, so there a clone
+/// copies the state.
+#[cfg(feature = "std")]
+type Shared<T> = alloc::sync::Arc<T>;
+#[cfg(not(feature = "std"))]
+type Shared<T> = alloc::boxed::Box<T>;
 
 /// Turbo Prover with processed keys
 ///
@@ -32,17 +47,34 @@ use crate::util::batch_inversion;
 #[derive(Clone)]
 pub struct Prover {
     label: Vec<u8>,
-    pub(crate) prover_key: ProverKey,
-    pub(crate) commit_key: CommitKey,
+    pub(crate) prover_key: Shared<ProverKey>,
+    pub(crate) commit_key: Shared<CommitKey>,
+    #[cfg(feature = "blst-backend")]
+    commit_tables: Shared<crate::blst_backend::CommitTables>,
     pub(crate) verifier_key: VerifierKey,
     pub(crate) transcript: Transcript,
-    sigma_evaluations: [Vec<BlsScalar>; 4],
+    sigma_evaluations: Shared<[Vec<BlsScalar>; 4]>,
     domain: EvaluationDomain,
+    #[cfg(not(feature = "std"))]
     quotient_domain: EvaluationDomain,
+    #[cfg(not(feature = "std"))]
     vanishing_coset_inverses: [BlsScalar; 8],
+    #[cfg(feature = "std")]
+    tables: Shared<std::sync::OnceLock<Tables>>,
     pub(crate) size: usize,
     pub(crate) constraints: usize,
     public_input_indexes: Vec<usize>,
+}
+
+/// Tables that speed up every proof.
+#[cfg(feature = "std")]
+struct Tables {
+    engine: crate::fr_vector::Engine,
+    /// The elements of the domain.
+    roots: Vec<crate::fast_fr::FastFr>,
+    /// Interpolates evaluations on the domain.
+    ifft: crate::fr_fft::Fft,
+    quotient: quotient::QuotientTables,
 }
 
 // The low 32 bits are deliberately all ones. Previous 32-bit decoders read
@@ -99,46 +131,98 @@ impl Prover {
         {
             return Err(dusk_bytes::Error::InvalidData.into());
         }
-        let first_period = vanishing_evaluations
-            .get(..8)
-            .ok_or(dusk_bytes::Error::InvalidData)?;
-        let mut vanishing_coset_inverses = [BlsScalar::zero(); 8];
-        vanishing_coset_inverses.copy_from_slice(first_period);
-        batch_inversion(&mut vanishing_coset_inverses);
+        #[cfg(not(feature = "std"))]
+        let vanishing_coset_inverses = {
+            let mut inverses: [_; 8] = vanishing_evaluations
+                .get(..8)
+                .and_then(|evaluations| evaluations.try_into().ok())
+                .ok_or(dusk_bytes::Error::InvalidData)?;
+            batch_inversion(&mut inverses);
+            inverses
+        };
 
         let transcript =
             Transcript::base(label.as_slice(), &verifier_key, constraints);
-        let sigma_evaluations = [
+        let sigma_evaluations = Shared::new([
             domain.fft(&prover_key.permutation.s_sigma_1.0),
             domain.fft(&prover_key.permutation.s_sigma_2.0),
             domain.fft(&prover_key.permutation.s_sigma_3.0),
             domain.fft(&prover_key.permutation.s_sigma_4.0),
-        ];
+        ]);
 
         Ok(Self {
             label,
-            prover_key,
-            commit_key,
+            prover_key: Shared::new(prover_key),
+            commit_key: Shared::new(commit_key),
+            #[cfg(feature = "blst-backend")]
+            commit_tables: Shared::default(),
             verifier_key,
             transcript,
             sigma_evaluations,
             domain,
+            #[cfg(not(feature = "std"))]
             quotient_domain,
+            #[cfg(not(feature = "std"))]
             vanishing_coset_inverses,
+            #[cfg(feature = "std")]
+            tables: Shared::default(),
             size,
             constraints,
             public_input_indexes,
         })
     }
 
-    /// Adds `hiding_degree + 1` random coefficients times `X^n - 1` to
-    /// the interpolated witnesses, preserving every evaluation on the domain.
+    /// Tables built by the first proof of this prover or of any of its clones.
+    #[cfg(feature = "std")]
+    fn tables(&self) -> &Tables {
+        crate::util::get_or_build(&self.tables, || {
+            let domain = &self.domain;
+            let engine = crate::fr_vector::Engine::detect(self.size);
+            Tables {
+                engine,
+                roots: crate::fr_poly::powers(
+                    &BlsScalar::one(),
+                    &domain.group_gen,
+                    self.size,
+                ),
+                ifft: crate::fr_fft::Fft::new(
+                    engine,
+                    domain.log_size_of_group,
+                    &domain.group_gen_inv,
+                    &BlsScalar::one(),
+                    &domain.size_inv,
+                ),
+                quotient: quotient::QuotientTables::new(
+                    engine,
+                    domain,
+                    &self.prover_key,
+                ),
+            }
+        })
+    }
+
+    /// Adds `blinders` times `X^n - 1` to a polynomial with `n` coefficients,
+    /// preserving every evaluation on the domain.
     ///
     /// appends:
     ///
-    /// if hiding degree = 1: (b2*X^(n+1) + b1*X^n - b2*X - b1) + witnesses
-    /// if hiding degree = 2: (b3*X^(n+2) + b2*X^(n+1) + b1*X^n - b3*X^2 - b2*X
-    /// - b1) + witnesses
+    /// with two blinders: (b2*X^(n+1) + b1*X^n - b2*X - b1) + witnesses
+    /// with three: (b3*X^(n+2) + b2*X^(n+1) + b1*X^n - b3*X^2 - b2*X - b1) +
+    /// witnesses
+    fn blind(
+        mut coefficients: Vec<BlsScalar>,
+        blinders: &[BlsScalar],
+    ) -> Polynomial {
+        for (i, blinder) in blinders.iter().enumerate() {
+            coefficients[i] -= blinder;
+            coefficients.push(*blinder);
+        }
+        Polynomial::from_coefficients_vec(coefficients)
+    }
+
+    /// Interpolates `witnesses` and blinds them with `hiding_degree + 1` random
+    /// scalars.
+    #[cfg(test)]
     pub(crate) fn blind_poly<R>(
         rng: &mut R,
         witnesses: &[BlsScalar],
@@ -151,22 +235,7 @@ impl Prover {
         let blinders: Vec<_> = (0..=hiding_degree)
             .map(|_| BlsScalar::random(&mut *rng))
             .collect();
-        Self::blind_poly_with_blinders(witnesses, &blinders, domain)
-    }
-
-    fn blind_poly_with_blinders(
-        witnesses: &[BlsScalar],
-        blinders: &[BlsScalar],
-        domain: &EvaluationDomain,
-    ) -> Polynomial {
-        let mut coefficients = domain.ifft(witnesses);
-
-        for (i, blinding_scalar) in blinders.iter().copied().enumerate() {
-            coefficients[i] -= blinding_scalar;
-            coefficients.push(blinding_scalar);
-        }
-
-        Polynomial::from_coefficients_vec(coefficients)
+        Self::blind(domain.ifft(witnesses), &blinders)
     }
 
     fn sample_wire_blinders<R>(rng: &mut R) -> [BlsScalar; 11]
@@ -176,61 +245,81 @@ impl Prover {
         core::array::from_fn(|_| BlsScalar::random(&mut *rng))
     }
 
-    fn blind_wire_polynomials(
-        witnesses: [&[BlsScalar]; 4],
-        blinders: &[BlsScalar; 11],
-        domain: &EvaluationDomain,
-    ) -> [Polynomial; 4] {
+    /// The blinders of each wire.
+    fn split_wire_blinders(blinders: &[BlsScalar; 11]) -> [&[BlsScalar]; 4] {
         // The shifted wires a, b and d are opened at both z and z * omega.
         // Quadratic masks leave one random coefficient after those two
         // evaluations to hide the commitment. The c wire needs a linear mask.
-        let blinders = [
+        [
             &blinders[..3],
             &blinders[3..6],
             &blinders[6..8],
             &blinders[8..],
-        ];
-        let blind = |i: usize| {
-            Self::blind_poly_with_blinders(witnesses[i], blinders[i], domain)
-        };
-        #[cfg(feature = "std")]
-        {
-            let ((a, b), (c, d)) = rayon::join(
-                || rayon::join(|| blind(0), || blind(1)),
-                || rayon::join(|| blind(2), || blind(3)),
-            );
-            [a, b, c, d]
-        }
-
-        #[cfg(not(feature = "std"))]
-        {
-            [blind(0), blind(1), blind(2), blind(3)]
-        }
+        ]
     }
 
-    fn commit_polynomials(
-        &self,
-        polynomials: [&Polynomial; 4],
-    ) -> Result<[Commitment; 4], Error> {
+    fn evaluate_polynomials<const N: usize>(
+        targets: &[(&Polynomial, BlsScalar); N],
+        domain_size: usize,
+    ) -> [BlsScalar; N] {
         #[cfg(feature = "std")]
         {
-            let commit = |i: usize| self.commit_key.commit(polynomials[i]);
-            let ((a, b), (c, d)) = rayon::join(
-                || rayon::join(|| commit(0), || commit(1)),
-                || rayon::join(|| commit(2), || commit(3)),
-            );
-            Ok([a?, b?, c?, d?])
+            const PARALLEL_EVAL_MIN_DOMAIN: usize = 1 << 10;
+            if domain_size >= PARALLEL_EVAL_MIN_DOMAIN
+                && rayon::current_num_threads() > 1
+            {
+                use rayon::prelude::*;
+
+                let mut values = [BlsScalar::zero(); N];
+                values.par_iter_mut().zip(&targets[..]).for_each(
+                    |(slot, (poly, point))| {
+                        *slot = poly.evaluate(point);
+                    },
+                );
+                return values;
+            }
         }
 
-        #[cfg(not(feature = "std"))]
+        let _ = domain_size;
+        core::array::from_fn(|i| targets[i].0.evaluate(&targets[i].1))
+    }
+
+    /// Commit to several polynomials at once.
+    fn commit<const K: usize>(
+        &self,
+        polynomials: [&Polynomial; K],
+    ) -> Result<[Commitment; K], Error> {
+        #[cfg(feature = "blst-backend")]
         {
-            Ok([
-                self.commit_key.commit(polynomials[0])?,
-                self.commit_key.commit(polynomials[1])?,
-                self.commit_key.commit(polynomials[2])?,
-                self.commit_key.commit(polynomials[3])?,
-            ])
+            let powers = &self.commit_key.powers_of_g;
+            if polynomials.iter().any(|poly| poly.len() > powers.len()) {
+                return Err(Error::PolynomialDegreeTooLarge);
+            }
+            if let Some(commitments) = self
+                .commit_tables
+                .commit(powers, polynomials.map(|poly| &poly[..]))
+            {
+                return Ok(commitments.map(Commitment::from));
+            }
         }
+
+        let mut out = [Commitment::default(); K];
+        #[cfg(feature = "std")]
+        {
+            use rayon::prelude::*;
+
+            out.par_iter_mut().zip(&polynomials[..]).try_for_each(
+                |(slot, poly)| {
+                    *slot = self.commit_key.commit(poly)?;
+                    Ok::<_, Error>(())
+                },
+            )?;
+        }
+        #[cfg(not(feature = "std"))]
+        for (slot, poly) in out.iter_mut().zip(polynomials) {
+            *slot = self.commit_key.commit(poly)?;
+        }
+        Ok(out)
     }
 
     fn prepare_serialize(
@@ -515,10 +604,40 @@ impl Prover {
         C: Circuit,
         R: RngCore + CryptoRng,
     {
-        let prover = Composer::prove(self.constraints, circuit)?;
+        #[cfg(feature = "std")]
+        let prof = {
+            static ENABLED: std::sync::OnceLock<bool> =
+                std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| {
+                std::env::var_os("PLONK_STAGE_PROFILE").is_some()
+            })
+        };
+        #[cfg(feature = "std")]
+        let t_start = if prof {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+
+        let prover = Composer::prove_fast(self.constraints, circuit)?;
+        #[cfg(feature = "std")]
+        let t_composer = t_start.map(|_| std::time::Instant::now());
 
         let size = self.size;
         let domain = self.domain;
+        #[cfg(feature = "std")]
+        let tables = self.tables();
+        #[cfg(not(feature = "std"))]
+        let ifft_roots = domain.precompute_ifft_roots();
+        let interpolate = |evaluations: &[BlsScalar],
+                           blinders: &[BlsScalar]| {
+            #[cfg(feature = "std")]
+            let coefficients =
+                tables.ifft.interpolate(evaluations, blinders.len());
+            #[cfg(not(feature = "std"))]
+            let coefficients = domain.ifft_with_roots(evaluations, &ifft_roots);
+            Self::blind(coefficients, blinders)
+        };
 
         let mut transcript = self.transcript_for_version(version);
 
@@ -534,18 +653,10 @@ impl Prover {
             .iter()
             .map(|index| {
                 prover
-                    .public_inputs
-                    .get(index)
-                    .copied()
+                    .public_input(*index)
                     .ok_or(Error::PublicInputNotFound { index: *index })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let dense_public_inputs = Composer::dense_public_inputs(
-            &self.public_input_indexes,
-            &public_inputs,
-            self.size,
-        );
-
         public_inputs
             .iter()
             .for_each(|pi| transcript.append_scalar(b"pi", pi));
@@ -557,29 +668,77 @@ impl Prover {
         let mut c_scalars = vec![BlsScalar::zero(); size];
         let mut d_scalars = vec![BlsScalar::zero(); size];
 
-        prover
-            .constraints
-            .iter()
-            .enumerate()
-            .for_each(|(i, constraint)| {
-                a_scalars[i] = prover[constraint.a];
-                b_scalars[i] = prover[constraint.b];
-                c_scalars[i] = prover[constraint.c];
-                d_scalars[i] = prover[constraint.d];
-            });
+        for i in 0..prover.constraints() {
+            let [a, b, c, d] = prover.wires(i);
+            a_scalars[i] = prover[a];
+            b_scalars[i] = prover[b];
+            c_scalars[i] = prover[c];
+            d_scalars[i] = prover[d];
+        }
 
         let wire_blinders = Self::sample_wire_blinders(rng);
-
-        let [a_poly, b_poly, c_poly, d_poly] = Self::blind_wire_polynomials(
-            [&a_scalars, &b_scalars, &c_scalars, &d_scalars],
-            &wire_blinders,
-            &domain,
-        );
+        let wire_blinders = Self::split_wire_blinders(&wire_blinders);
+        let wires = [&a_scalars, &b_scalars, &c_scalars, &d_scalars];
+        let [a_poly, b_poly, c_poly, d_poly] = {
+            let mut polynomials = [const { Polynomial::zero() }; 4];
+            #[cfg(feature = "std")]
+            rayon::scope(|scope| {
+                for ((slot, wire), blinders) in
+                    polynomials.iter_mut().zip(wires).zip(wire_blinders)
+                {
+                    let interpolate = &interpolate;
+                    scope.spawn(move |_| *slot = interpolate(wire, blinders));
+                }
+            });
+            #[cfg(not(feature = "std"))]
+            for ((slot, wire), blinders) in
+                polynomials.iter_mut().zip(wires).zip(wire_blinders)
+            {
+                *slot = interpolate(wire, blinders);
+            }
+            polynomials
+        };
+        #[cfg(feature = "std")]
+        let t_wire_ifft = t_start.map(|_| std::time::Instant::now());
 
         // commit to wire polynomials
         // ([a(x)]_1, [b(x)]_1, [c(x)]_1, [d(x)]_1)
-        let [a_comm, b_comm, c_comm, d_comm] =
-            self.commit_polynomials([&a_poly, &b_poly, &c_poly, &d_poly])?;
+        #[cfg(feature = "blst-backend")]
+        let wire_commitments = {
+            for (wire, blinders) in [
+                &mut a_scalars,
+                &mut b_scalars,
+                &mut c_scalars,
+                &mut d_scalars,
+            ]
+            .into_iter()
+            .zip(wire_blinders)
+            {
+                wire.extend_from_slice(blinders);
+            }
+            let commitments = self.commit_tables.commit_wires(
+                &self.commit_key.powers_of_g,
+                &domain,
+                [&a_scalars, &b_scalars, &c_scalars, &d_scalars],
+            );
+            for wire in [
+                &mut a_scalars,
+                &mut b_scalars,
+                &mut c_scalars,
+                &mut d_scalars,
+            ] {
+                wire.truncate(size);
+            }
+            commitments.map(|c| c.map(Commitment::from))
+        };
+        #[cfg(not(feature = "blst-backend"))]
+        let wire_commitments = None;
+        let [a_comm, b_comm, c_comm, d_comm] = match wire_commitments {
+            Some(commitments) => commitments,
+            None => self.commit([&a_poly, &b_poly, &c_poly, &d_poly])?,
+        };
+        #[cfg(feature = "std")]
+        let t_wire_msm = t_start.map(|_| std::time::Instant::now());
 
         // Add wire polynomial commitments to transcript
         transcript.append_commitment(b"a_comm", &a_comm);
@@ -605,12 +764,28 @@ impl Prover {
             c_scalars.as_slice(),
             d_scalars.as_slice(),
         ];
+        #[cfg(feature = "std")]
+        let permutation = permutation::evaluate(
+            tables.engine,
+            &tables.roots,
+            wires,
+            sigma,
+            &beta,
+            &gamma,
+        );
+        #[cfg(not(feature = "std"))]
         let permutation = prover
             .perm
             .compute_permutation_vec(&domain, wires, &beta, &gamma, sigma);
 
-        let z_poly = Self::blind_poly(rng, &permutation, 2, &domain);
-        let z_comm = self.commit_key.commit(&z_poly)?;
+        let blinders: [_; 3] =
+            core::array::from_fn(|_| BlsScalar::random(&mut *rng));
+        let z_poly = interpolate(&permutation, &blinders);
+        #[cfg(feature = "std")]
+        let t_perm = t_start.map(|_| std::time::Instant::now());
+        let [z_comm] = self.commit([&z_poly])?;
+        #[cfg(feature = "std")]
+        let t_z_msm = t_start.map(|_| std::time::Instant::now());
         transcript.append_commitment(b"z_comm", &z_comm);
 
         // round 3
@@ -626,38 +801,74 @@ impl Prover {
             transcript.challenge_scalar(b"variable base separation challenge");
 
         // compute public inputs polynomial
-        let pi_poly = domain.ifft(&dense_public_inputs);
-        let pi_poly = Polynomial::from_coefficients_vec(pi_poly);
+        let pi_poly = if public_inputs.iter().all(|pi| *pi == BlsScalar::zero())
+        {
+            Polynomial::zero()
+        } else {
+            let dense_public_inputs = Composer::dense_public_inputs(
+                &self.public_input_indexes,
+                &public_inputs,
+                self.size,
+            );
+            interpolate(&dense_public_inputs, &[])
+        };
 
         // compute quotient polynomial
-        let wires = (&a_poly, &b_poly, &c_poly, &d_poly);
-        let args = &(
-            alpha,
-            beta,
-            gamma,
-            range_sep_challenge,
-            logic_sep_challenge,
-            fixed_base_sep_challenge,
-            var_base_sep_challenge,
+        #[cfg(feature = "std")]
+        let [
+            mut t_low_vec,
+            mut t_mid_vec,
+            mut t_high_vec,
+            mut t_fourth_vec,
+        ] = tables.quotient.compute(
+            &tables.ifft,
+            &quotient::Witness {
+                wires: [&a_poly, &b_poly, &c_poly, &d_poly],
+                z: &z_poly,
+                public_inputs: &pi_poly,
+                alpha,
+                beta,
+                gamma,
+                range: range_sep_challenge,
+                logic: logic_sep_challenge,
+                fixed_base: fixed_base_sep_challenge,
+                variable_base: var_base_sep_challenge,
+            },
         );
-        let t_poly = quotient_poly::compute(
-            &self.quotient_domain,
-            &self.prover_key,
-            &z_poly,
-            wires,
-            &pi_poly,
-            &self.vanishing_coset_inverses,
-            args,
-        )?;
-
-        // Split at multiples of n. The first three chunks have degree at
-        // most n after blinding; the fourth can have degree n + 9.
-        let domain_size = domain.size();
-
-        let mut t_low_vec = t_poly[0..domain_size].to_vec();
-        let mut t_mid_vec = t_poly[domain_size..2 * domain_size].to_vec();
-        let mut t_high_vec = t_poly[2 * domain_size..3 * domain_size].to_vec();
-        let mut t_fourth_vec = t_poly[3 * domain_size..].to_vec();
+        #[cfg(not(feature = "std"))]
+        let [
+            mut t_low_vec,
+            mut t_mid_vec,
+            mut t_high_vec,
+            mut t_fourth_vec,
+        ] = {
+            let t_poly = quotient_poly::compute(
+                &self.quotient_domain,
+                &self.prover_key,
+                &z_poly,
+                (&a_poly, &b_poly, &c_poly, &d_poly),
+                &pi_poly,
+                &self.vanishing_coset_inverses,
+                &(
+                    alpha,
+                    beta,
+                    gamma,
+                    range_sep_challenge,
+                    logic_sep_challenge,
+                    fixed_base_sep_challenge,
+                    var_base_sep_challenge,
+                ),
+            )?;
+            let domain_size = domain.size();
+            [
+                t_poly[0..domain_size].to_vec(),
+                t_poly[domain_size..2 * domain_size].to_vec(),
+                t_poly[2 * domain_size..3 * domain_size].to_vec(),
+                t_poly[3 * domain_size..].to_vec(),
+            ]
+        };
+        #[cfg(feature = "std")]
+        let t_quot = t_start.map(|_| std::time::Instant::now());
 
         // select 3 blinding factors for the quotient splitted polynomials
         let b_12 = BlsScalar::random(&mut *rng);
@@ -685,12 +896,9 @@ impl Prover {
 
         // commit to split quotient polynomial
         let [t_low_comm, t_mid_comm, t_high_comm, t_fourth_comm] = self
-            .commit_polynomials([
-                &t_low_poly,
-                &t_mid_poly,
-                &t_high_poly,
-                &t_fourth_poly,
-            ])?;
+            .commit([&t_low_poly, &t_mid_poly, &t_high_poly, &t_fourth_poly])?;
+        #[cfg(feature = "std")]
+        let t_quot_msm = t_start.map(|_| std::time::Instant::now());
 
         // add quotient polynomial commitments to transcript
         transcript.append_commitment(b"t_low_comm", &t_low_comm);
@@ -701,33 +909,50 @@ impl Prover {
         // round 4
         // compute evaluation challenge 'z'
         let z_challenge = transcript.challenge_scalar(b"z_challenge");
+        let z_w_challenge = z_challenge * domain.group_gen;
 
-        // compute opening evaluations
-        let a_eval = a_poly.evaluate(&z_challenge);
-        let b_eval = b_poly.evaluate(&z_challenge);
-        let c_eval = c_poly.evaluate(&z_challenge);
-        let d_eval = d_poly.evaluate(&z_challenge);
+        // compute opening, shifted, and selector evaluations
+        let eval_targets: [(&Polynomial, BlsScalar); 16] = [
+            (&a_poly, z_challenge),
+            (&b_poly, z_challenge),
+            (&c_poly, z_challenge),
+            (&d_poly, z_challenge),
+            (&self.prover_key.permutation.s_sigma_1.0, z_challenge),
+            (&self.prover_key.permutation.s_sigma_2.0, z_challenge),
+            (&self.prover_key.permutation.s_sigma_3.0, z_challenge),
+            (&z_poly, z_w_challenge),
+            (&a_poly, z_w_challenge),
+            (&b_poly, z_w_challenge),
+            (&d_poly, z_w_challenge),
+            // These selector/constant polynomials are shared across widgets.
+            // Evaluate them from the arithmetic key to match transcript-seeded
+            // commitments under the corresponding labels.
+            (&self.prover_key.arithmetic.q_arith.0, z_challenge),
+            (&self.prover_key.arithmetic.q_c.0, z_challenge),
+            (&self.prover_key.arithmetic.q_l.0, z_challenge),
+            (&self.prover_key.arithmetic.q_r.0, z_challenge),
+            (&pi_poly, z_challenge),
+        ];
 
-        let s_sigma_1_eval = self
-            .prover_key
-            .permutation
-            .s_sigma_1
-            .0
-            .evaluate(&z_challenge);
-        let s_sigma_2_eval = self
-            .prover_key
-            .permutation
-            .s_sigma_2
-            .0
-            .evaluate(&z_challenge);
-        let s_sigma_3_eval = self
-            .prover_key
-            .permutation
-            .s_sigma_3
-            .0
-            .evaluate(&z_challenge);
-
-        let z_eval = z_poly.evaluate(&(z_challenge * domain.group_gen));
+        let eval_values = Self::evaluate_polynomials(&eval_targets, size);
+        let [
+            a_eval,
+            b_eval,
+            c_eval,
+            d_eval,
+            s_sigma_1_eval,
+            s_sigma_2_eval,
+            s_sigma_3_eval,
+            z_eval,
+            a_w_eval,
+            b_w_eval,
+            d_w_eval,
+            q_arith_eval,
+            q_c_eval,
+            q_l_eval,
+            q_r_eval,
+            pi_eval,
+        ] = eval_values;
 
         // add opening evaluations to transcript.
         transcript.append_scalar(b"a_eval", &a_eval);
@@ -740,21 +965,6 @@ impl Prover {
         transcript.append_scalar(b"s_sigma_3_eval", &s_sigma_3_eval);
 
         transcript.append_scalar(b"z_eval", &z_eval);
-
-        // compute shifted evaluations
-        let a_w_eval = a_poly.evaluate(&(z_challenge * domain.group_gen));
-        let b_w_eval = b_poly.evaluate(&(z_challenge * domain.group_gen));
-        let d_w_eval = d_poly.evaluate(&(z_challenge * domain.group_gen));
-
-        // compute selector evaluations
-        let q_arith_eval =
-            self.prover_key.arithmetic.q_arith.0.evaluate(&z_challenge);
-        // These selector/constant polynomials are shared across widgets.
-        // Evaluate them from the arithmetic key to match transcript-seeded
-        // commitments under the corresponding labels.
-        let q_c_eval = self.prover_key.arithmetic.q_c.0.evaluate(&z_challenge);
-        let q_l_eval = self.prover_key.arithmetic.q_l.0.evaluate(&z_challenge);
-        let q_r_eval = self.prover_key.arithmetic.q_r.0.evaluate(&z_challenge);
 
         // add shifted evaluations to transcript
         transcript.append_scalar(b"a_w_eval", &a_w_eval);
@@ -786,11 +996,14 @@ impl Prover {
         };
 
         // round 5
-        // compute the challenge 'v'
+        // compute the opening challenges 'v' and 'v_w'
         let v_challenge = transcript.challenge_scalar(b"v_challenge");
+        let v_w_challenge = transcript.challenge_scalar(b"v_w_challenge");
 
-        // compute linearization polynomial
-        let r_poly = linearization_poly::compute(
+        // The terms of the linearization polynomial, which are also those of
+        // the opening proof polynomial 'W_z(X)'. This leaves out the
+        // constant term, which has no effect on that polynomial.
+        let mut terms = linearization_poly::terms(
             &self.prover_key,
             &linearization_poly::LinearizationChallenges {
                 alpha,
@@ -805,48 +1018,102 @@ impl Prover {
             &z_poly,
             &evaluations,
             &domain,
-            &t_low_poly,
-            &t_mid_poly,
-            &t_high_poly,
-            &t_fourth_poly,
-            &public_inputs,
+            [&t_low_poly, &t_mid_poly, &t_high_poly, &t_fourth_poly],
+        )
+        .to_vec();
+        let mut opening_eval = -evaluations.linearization_constant(
+            &domain.evaluate_first_lagrange_coefficient(z_challenge),
+            &pi_eval,
+            &alpha,
+            &beta,
+            &gamma,
         );
+        let mut power = v_challenge;
+        for (polynomial, evaluation) in [
+            (&a_poly, a_eval),
+            (&b_poly, b_eval),
+            (&c_poly, c_eval),
+            (&d_poly, d_eval),
+            (&self.prover_key.permutation.s_sigma_1.0, s_sigma_1_eval),
+            (&self.prover_key.permutation.s_sigma_2.0, s_sigma_2_eval),
+            (&self.prover_key.permutation.s_sigma_3.0, s_sigma_3_eval),
+            // Bind selector evaluations (q_*) used inside the verifier
+            // linearization commitment to their committed polynomials by
+            // including them in the same batched opening at `z`.
+            (&self.prover_key.arithmetic.q_arith.0, q_arith_eval),
+            (&self.prover_key.arithmetic.q_c.0, q_c_eval),
+            (&self.prover_key.arithmetic.q_l.0, q_l_eval),
+            (&self.prover_key.arithmetic.q_r.0, q_r_eval),
+        ] {
+            terms.push((power, polynomial));
+            opening_eval += power * evaluation;
+            power *= v_challenge;
+        }
+        // The shifted opening proof polynomial 'W_zw(X)'
+        let shifted_terms = [
+            (BlsScalar::one(), &z_poly),
+            (v_w_challenge, &a_poly),
+            (v_w_challenge.square(), &b_poly),
+            (v_w_challenge.square() * v_w_challenge, &d_poly),
+        ];
 
-        // compute the opening proof polynomial 'W_z(X)'
-        let aggregate_witness = CommitKey::compute_aggregate_witness(
-            &[
-                &r_poly,
-                &a_poly,
-                &b_poly,
-                &c_poly,
-                &d_poly,
-                &self.prover_key.permutation.s_sigma_1.0,
-                &self.prover_key.permutation.s_sigma_2.0,
-                &self.prover_key.permutation.s_sigma_3.0,
-                // Bind selector evaluations (q_*) used inside the verifier
-                // linearization commitment to their committed polynomials
-                // by including them in the same batched opening at `z`.
-                &self.prover_key.arithmetic.q_arith.0,
-                &self.prover_key.arithmetic.q_c.0,
-                &self.prover_key.arithmetic.q_l.0,
-                &self.prover_key.arithmetic.q_r.0,
-            ],
-            &z_challenge,
-            &v_challenge,
-        );
-        let w_z_chall_comm = self.commit_key.commit(&aggregate_witness)?;
+        let open = || Polynomial::divide_combination(&terms, &z_challenge);
+        let open_shifted =
+            || Polynomial::divide_combination(&shifted_terms, &z_w_challenge).0;
+        #[cfg(feature = "std")]
+        let ((aggregate_witness, remainder), shifted_aggregate_witness) =
+            rayon::join(open, open_shifted);
+        #[cfg(not(feature = "std"))]
+        let ((aggregate_witness, remainder), shifted_aggregate_witness) =
+            (open(), open_shifted());
 
-        // compute the shifted challenge 'v_w'
-        let v_w_challenge = transcript.challenge_scalar(b"v_w_challenge");
+        // This is what the verifier checks: at the random point `z`, the
+        // constraints are the quotient times the vanishing polynomial. For
+        // constraints that do not hold there is no such quotient.
+        if remainder != opening_eval {
+            return Err(Error::CircuitUnsatisfied);
+        }
 
-        // compute the shifted opening proof polynomial 'W_zw(X)'
-        let shifted_aggregate_witness = CommitKey::compute_aggregate_witness(
-            &[&z_poly, &a_poly, &b_poly, &d_poly],
-            &(z_challenge * domain.group_gen),
-            &v_w_challenge,
-        );
-        let w_z_chall_w_comm =
-            self.commit_key.commit(&shifted_aggregate_witness)?;
+        let [w_z_chall_comm, w_z_chall_w_comm] =
+            self.commit([&aggregate_witness, &shifted_aggregate_witness])?;
+
+        #[cfg(feature = "std")]
+        if let (
+            Some(t0),
+            Some(tc),
+            Some(twi),
+            Some(twm),
+            Some(tp),
+            Some(tzm),
+            Some(tq),
+            Some(tqm),
+        ) = (
+            t_start,
+            t_composer,
+            t_wire_ifft,
+            t_wire_msm,
+            t_perm,
+            t_z_msm,
+            t_quot,
+            t_quot_msm,
+        ) {
+            let tend = std::time::Instant::now();
+            let ms = |a: std::time::Instant, b: std::time::Instant| {
+                b.duration_since(a).as_secs_f64() * 1e3
+            };
+            std::eprintln!(
+                "[stage n={size:5}] total={:6.2}ms | composer={:5.2} wire_ifft={:5.2} wire_msm={:5.2} perm+z_ifft={:5.2} z_msm={:5.2} quot={:6.2} quot_msm={:5.2} r4+r5={:5.2}",
+                ms(t0, tend),
+                ms(t0, tc),
+                ms(tc, twi),
+                ms(twi, twm),
+                ms(twm, tp),
+                ms(tp, tzm),
+                ms(tzm, tq),
+                ms(tq, tqm),
+                ms(tqm, tend),
+            );
+        }
 
         let proof = Proof {
             a_comm,
@@ -881,7 +1148,7 @@ mod tests {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
-    use super::Prover;
+    use super::{Prover, Shared};
     use crate::error::Error;
     use crate::fft::{EvaluationDomain, Evaluations, Polynomial};
     use crate::prelude::{
@@ -965,21 +1232,6 @@ mod tests {
 
         assert_eq!(decoded.to_bytes(), bytes);
         assert_eq!(decoded.domain, prover.domain);
-        assert_eq!(decoded.quotient_domain, prover.quotient_domain);
-        assert_eq!(
-            decoded.vanishing_coset_inverses,
-            prover.vanishing_coset_inverses
-        );
-        assert_eq!(decoded.vanishing_coset_inverses.len(), 8);
-
-        for (i, evaluation) in
-            decoded.prover_key.v_h_coset_8n().evals.iter().enumerate()
-        {
-            assert_eq!(
-                decoded.vanishing_coset_inverses[i & 7],
-                evaluation.invert().unwrap()
-            );
-        }
 
         let mut original_rng = StdRng::seed_from_u64(48);
         let mut decoded_rng = StdRng::seed_from_u64(48);
@@ -990,6 +1242,43 @@ mod tests {
             .prove(&mut decoded_rng, &MinimalCircuit)
             .expect("decoded prover should prove");
         assert_eq!(decoded_proof, original_proof);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn clones_share_state_and_derived_tables_are_built_by_the_first_proof() {
+        let mut rng = StdRng::seed_from_u64(51);
+        let pp = PublicParameters::setup(1 << 6, &mut rng)
+            .expect("public parameters should build");
+        let (compiled, _) = Compiler::compile::<MinimalCircuit>(&pp, b"lazy")
+            .expect("circuit should compile");
+        let decoded = Prover::try_from_bytes(compiled.to_bytes())
+            .expect("prover bytes should decode");
+
+        for prover in [compiled, decoded] {
+            let clone = prover.clone();
+            assert!(Shared::ptr_eq(&prover.prover_key, &clone.prover_key));
+            assert!(Shared::ptr_eq(&prover.commit_key, &clone.commit_key));
+            assert!(Shared::ptr_eq(
+                &prover.sigma_evaluations,
+                &clone.sigma_evaluations
+            ));
+            assert!(prover.tables.get().is_none());
+
+            // A proof by a clone fills the tables for the original, whose
+            // proofs do not change.
+            let proof = clone
+                .prove(&mut StdRng::seed_from_u64(52), &MinimalCircuit)
+                .expect("clone should prove");
+            let built = prover.tables.get().expect("tables are shared");
+            assert!(core::ptr::eq(built, clone.tables()));
+            assert_eq!(
+                prover
+                    .prove(&mut StdRng::seed_from_u64(52), &MinimalCircuit)
+                    .expect("original should prove"),
+                proof
+            );
+        }
     }
 
     #[test]
@@ -1175,7 +1464,7 @@ mod tests {
             Prover::new(
                 prover.label.clone(),
                 prover_key,
-                prover.commit_key.clone(),
+                (*prover.commit_key).clone(),
                 prover.verifier_key,
                 size,
                 constraints,
@@ -1189,7 +1478,7 @@ mod tests {
             ));
         };
 
-        let mut short_evaluations = prover.prover_key.clone();
+        let mut short_evaluations = (*prover.prover_key).clone();
         short_evaluations.v_h_coset_8n.evals.pop();
         assert_invalid_data(rebuild(
             short_evaluations,
@@ -1197,7 +1486,7 @@ mod tests {
             prover.constraints,
         ));
 
-        let mut zero_evaluation = prover.prover_key.clone();
+        let mut zero_evaluation = (*prover.prover_key).clone();
         zero_evaluation.v_h_coset_8n.evals[0] = BlsScalar::zero();
         assert_invalid_data(rebuild(
             zero_evaluation,
@@ -1206,7 +1495,7 @@ mod tests {
         ));
 
         assert_invalid_data(rebuild(
-            prover.prover_key.clone(),
+            (*prover.prover_key).clone(),
             prover.size,
             prover.size + 1,
         ));
@@ -1427,28 +1716,6 @@ mod tests {
     }
 
     #[test]
-    fn precomputed_wire_blinders_preserve_rng_order() {
-        let domain = EvaluationDomain::new(8).unwrap();
-        let witnesses: Vec<_> = (0..domain.size())
-            .map(|i| BlsScalar::from(i as u64))
-            .collect();
-        let mut sequential_rng = StdRng::seed_from_u64(0x0005_16da);
-        let mut precomputed_rng = sequential_rng.clone();
-
-        let sequential = [
-            Prover::blind_poly(&mut sequential_rng, &witnesses, 2, &domain),
-            Prover::blind_poly(&mut sequential_rng, &witnesses, 2, &domain),
-            Prover::blind_poly(&mut sequential_rng, &witnesses, 1, &domain),
-            Prover::blind_poly(&mut sequential_rng, &witnesses, 2, &domain),
-        ];
-        let blinders = Prover::sample_wire_blinders(&mut precomputed_rng);
-        let precomputed =
-            Prover::blind_wire_polynomials([&witnesses; 4], &blinders, &domain);
-
-        assert_eq!(precomputed, sequential);
-    }
-
-    #[test]
     fn deterministic_v3_proof_matches_blinding_digest() {
         let mut setup_rng = StdRng::seed_from_u64(0x9235_e700);
         let pp = PublicParameters::setup(1 << 10, &mut setup_rng)
@@ -1514,7 +1781,8 @@ mod tests {
                 .expect("circuit should compile");
 
         // Shorten q_m with coset evaluations that still match it.
-        let q_m = &mut prover.prover_key.arithmetic.q_m;
+        let mut key = (*prover.prover_key).clone();
+        let q_m = &mut key.arithmetic.q_m;
         assert!(q_m.0.len() > 1);
         let domain = q_m.1.domain();
         let shorter = Polynomial::from_coefficients_vec(q_m.0[1..].to_vec());
@@ -1523,6 +1791,7 @@ mod tests {
             shorter,
             Evaluations::from_vec_and_domain(evaluations, domain),
         );
+        prover.prover_key = Shared::new(key);
         let bytes = prover.to_bytes();
 
         let decoded = Prover::try_from_bytes(&bytes)
@@ -1533,8 +1802,9 @@ mod tests {
         // for every selector and sigma the encoding stores.
         for i in 0..prover_key_pairs!(prover.prover_key, &).len() {
             let mut prover = prover.clone();
-            prover_key_pairs!(prover.prover_key, &mut)[i].1.evals[0] +=
-                BlsScalar::one();
+            let mut key = (*prover.prover_key).clone();
+            prover_key_pairs!(key, &mut)[i].1.evals[0] += BlsScalar::one();
+            prover.prover_key = Shared::new(key);
             assert!(matches!(
                 Prover::try_from_bytes(prover.to_bytes()),
                 Err(Error::BytesError(dusk_bytes::Error::InvalidData))
@@ -1590,6 +1860,119 @@ mod tests {
                 result.expect("checked above"),
                 Err(Error::NotEnoughBytes)
             ));
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn deterministic_proof_is_bit_identical_across_thread_counts_and_pi_modes()
+    {
+        use dusk_jubjub::{JubJubExtended, JubJubScalar};
+
+        use crate::composer::TorsionFreeWitnessPoint;
+
+        struct MixedCircuit {
+            public_value: Option<BlsScalar>,
+            bad_witness: bool,
+        }
+
+        impl Circuit for MixedCircuit {
+            fn circuit(&self, composer: &mut Composer) -> Result<(), Error> {
+                let a_val = if self.bad_witness {
+                    BlsScalar::from(3u64)
+                } else {
+                    BlsScalar::from(2u64)
+                };
+                let a = composer.append_witness(a_val);
+                let b = composer.append_witness(BlsScalar::from(3u64));
+                let y = composer.append_witness(JubJubScalar::from(7u64));
+                let z = composer.append_point(
+                    JubJubExtended::from(dusk_jubjub::GENERATOR_EXTENDED)
+                        * JubJubScalar::from(7u64),
+                )?;
+                let tf_z = TorsionFreeWitnessPoint::new_unchecked(z);
+
+                if let Some(pi) = self.public_value {
+                    composer.append_public(pi);
+                }
+
+                for _ in 0..4 {
+                    let prod =
+                        composer.gate_mul(Constraint::new().mult(1).a(a).b(b));
+                    composer.assert_equal_constant(
+                        prod,
+                        BlsScalar::from(6u64),
+                        None,
+                    );
+                    composer.component_range_bits::<32>(a);
+                    composer.append_logic_and::<16>(a, b);
+                    composer.append_logic_xor::<16>(a, b);
+                    composer.component_add_point(tf_z, tf_z);
+                    composer.component_mul_generator(
+                        y,
+                        dusk_jubjub::GENERATOR_EXTENDED,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+
+        let mut setup_rng = StdRng::seed_from_u64(0xCAFE_BABE);
+        let pp = PublicParameters::setup(1 << 12, &mut setup_rng).unwrap();
+
+        for public_value in [
+            None,
+            Some(BlsScalar::zero()),
+            Some(BlsScalar::from(12345u64)),
+        ] {
+            let circuit = MixedCircuit {
+                public_value,
+                bad_witness: false,
+            };
+            let (prover, verifier) =
+                Compiler::compile_with_circuit(&pp, b"det-threads", &circuit)
+                    .unwrap();
+            // Ensure that every parallel step has several tasks.
+            assert!(prover.size >= (1 << 11));
+
+            let ref_pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let (ref_proof, ref_pi) = ref_pool.install(|| {
+                let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF);
+                prover.prove(&mut rng, &circuit).unwrap()
+            });
+            verifier.verify(&ref_proof, &ref_pi).unwrap();
+            let ref_bytes = ref_proof.to_bytes();
+
+            for threads in [3, 4, 8, 9] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let (proof, pi) = pool.install(|| {
+                    let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF);
+                    prover.prove(&mut rng, &circuit).unwrap()
+                });
+                assert_eq!(
+                    proof.to_bytes(),
+                    ref_bytes,
+                    "proof bytes differed for pi={public_value:?} with {threads} threads"
+                );
+                assert_eq!(pi, ref_pi);
+                verifier.verify(&proof, &pi).unwrap();
+            }
+
+            let bad_circuit = MixedCircuit {
+                public_value,
+                bad_witness: true,
+            };
+            let mut bad_rng = StdRng::seed_from_u64(0xBAD0_C0DE);
+            assert_eq!(
+                prover.prove(&mut bad_rng, &bad_circuit),
+                Err(Error::CircuitUnsatisfied)
+            );
         }
     }
 }

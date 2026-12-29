@@ -9,8 +9,9 @@
 
 use dusk_bls12_381::BlsScalar;
 
-use super::bits::recompose_bits;
+use super::bits::{canonical_limbs, low_bits, power_of_two, shift_right};
 use super::{Composer, Constraint, Witness};
+use crate::fast_fr::{FastFr, invert_fast_fr_nonzero};
 
 /// Truncation gadgets
 impl Composer {
@@ -33,12 +34,13 @@ impl Composer {
         // A canonical field element is < 2^255, so its high part fits in
         // `255 - num_bits` bits.
         let high_bits = 255 - num_bits;
-        let pow = BlsScalar::pow_of_2(num_bits as u64);
+        let pow = power_of_two(num_bits);
 
         // high = floor(input / 2^num_bits), recomposed from the high input
         // bits, range-checked so it cannot absorb a different low part.
-        let input_bits = self[input].to_bits();
-        let high_value = recompose_bits(&input_bits, num_bits, 256);
+        let input_value = canonical_limbs(&self[input]);
+        let high_value =
+            BlsScalar::from_raw(shift_right(&input_value, num_bits));
         let high = self.append_witness(high_value);
         self.range_check(high, high_bits);
 
@@ -100,7 +102,8 @@ impl Composer {
 
         // Split the low `N` bits off `witness` as a bounded witness, then bind
         // it back to `witness` through the shared truncation split.
-        let low_value = recompose_bits(&self[witness].to_bits(), 0, N);
+        let low_value = low_bits(&canonical_limbs(&self[witness]), N);
+        let low_value = BlsScalar::from_raw(low_value);
         let low = self.append_witness(low_value);
         self.range_check(low, N);
         self.bind_truncation_split(witness, low, N);
@@ -129,9 +132,9 @@ impl Composer {
         // Modulus-derived bounds: write `r - 1 = r_high * 2^num_bits + r_low`.
         // The split is canonical (i.e. `< r`, not `< 2r`) iff `(high, low) <=
         // (r_high, r_low)` lexicographically.
-        let modulus_bits = (-BlsScalar::one()).to_bits();
-        let r_low = recompose_bits(&modulus_bits, 0, num_bits);
-        let r_high = recompose_bits(&modulus_bits, num_bits, 256);
+        let max = canonical_limbs(&-BlsScalar::one());
+        let r_low = BlsScalar::from_raw(low_bits(&max, num_bits));
+        let r_high = BlsScalar::from_raw(shift_right(&max, num_bits));
 
         // Enforce `high <= r_high` via `diff = r_high - high in [0,
         // 2^high_bits)`.
@@ -146,7 +149,12 @@ impl Composer {
         // is_top = 1 iff high == r_high (diff == 0). Standard is-zero gadget:
         // set `product = diff * inverse` and `is_top = 1 - product`, then the
         // final gate `diff * is_top = 0` pins everything.
-        let diff_inverse = self[diff].invert().unwrap_or(BlsScalar::zero());
+        let diff_value = FastFr::from_bls(&self[diff]);
+        let diff_inverse = match diff_value.is_zero() {
+            true => diff_value,
+            false => invert_fast_fr_nonzero(diff_value),
+        }
+        .to_bls();
         let inverse = self.append_witness(diff_inverse);
         let product =
             self.gate_mul(Constraint::new().mult(1).a(diff).b(inverse));

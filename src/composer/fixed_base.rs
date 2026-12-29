@@ -8,15 +8,14 @@
 //! `component_mul_generator`, its width bounds, and the canonicality check on
 //! the input scalar.
 
-use alloc::vec::Vec;
-
 use dusk_bls12_381::BlsScalar;
 use dusk_jubjub::{JubJubAffine, JubJubExtended, JubJubScalar};
 use subtle::{Choice, ConditionallyNegatable, ConditionallySelectable};
 
+use super::jubjub::FixedBase;
 use super::{
     Composer, Constraint, TorsionFreeWitnessPoint, Witness, WitnessPoint,
-    constraint_system,
+    jubjub,
 };
 use crate::error::Error;
 
@@ -119,11 +118,15 @@ impl Composer {
     ) -> Result<TorsionFreeWitnessPoint, Error> {
         let generator = generator.into();
 
-        if generator.get_z() == BlsScalar::zero()
-            || !bool::from(generator.is_on_curve())
-            || !bool::from(generator.is_prime_order())
-        {
-            return Err(Error::JubJubGeneratorNotPrimeOrder);
+        if known_table(&generator).is_none() {
+            let is_prime_order = bool::from(generator.is_on_curve())
+                && jubjub::to_affine(&generator).is_some_and(|affine| {
+                    affine != JubJubAffine::identity()
+                        && jubjub::is_torsion_free(&affine)
+                });
+            if !is_prime_order {
+                return Err(Error::JubJubGeneratorNotPrimeOrder);
+            }
         }
 
         // Reject malformed values during honest witness generation instead of
@@ -135,7 +138,7 @@ impl Composer {
                 None => return Err(Error::JubJubScalarMalformed),
             };
 
-        let wnaf_entries = naf(&scalar);
+        let wnaf_entries = jubjub::naf(&scalar);
 
         // The generator passed the exact prime-order validation above, so
         // its multiples cannot leave the prime-order subgroup.
@@ -158,80 +161,31 @@ impl Composer {
     ) -> Result<WitnessPoint, Error> {
         self.assert_canonical_jubjub_scalar(jubjub);
 
-        // Compute [2^i]generator and reverse the table to match the
-        // most-significant-first Horner recurrence of the scalar accumulator.
-        let mut wnaf_point_multiples: Vec<_> = {
-            let mut multiples =
-                vec![JubJubExtended::default(); FIXED_BASE_SIGNED_DIGIT_ROUNDS];
+        if signed_digits.iter().any(|digit| !(-1..=1).contains(digit)) {
+            return Err(Error::UnsupportedWNAF2k);
+        }
 
-            multiples[0] = generator;
-
-            for i in 1..FIXED_BASE_SIGNED_DIGIT_ROUNDS {
-                multiples[i] = multiples[i - 1].double();
+        // The multiples [2^i]generator, in the most-significant-first order of
+        // the Horner recurrence of the scalar accumulator.
+        let owned;
+        let base = match known_table(&generator) {
+            Some(base) => base,
+            None => {
+                owned = jubjub::to_affine(&generator)
+                    .map(|generator| jubjub::fixed_base(&generator))
+                    .ok_or(Error::JubJubPointDegenerate)?;
+                &owned
             }
-
-            dusk_jubjub::batch_normalize(&mut multiples).collect()
         };
+        let point_acc = jubjub::fixed_base_sums(base, signed_digits);
 
-        wnaf_point_multiples.reverse();
-
-        // initialize the accumulators
-        let mut scalar_acc = vec![BlsScalar::zero()];
-        let mut point_acc = vec![JubJubAffine::identity()];
-
-        // Auxiliary point to help with checks on the backend.
-        let two = BlsScalar::from(2u64);
-        let xy_alphas: Vec<_> = signed_digits
-            .iter()
-            .rev()
-            .enumerate()
-            .map(|(i, &digit)| {
-                if !(-1..=1).contains(&digit) {
-                    return Err(Error::UnsupportedWNAF2k);
-                }
-                // Honest digits are secret: select their addends without
-                // branching on them.
-                let nonzero = Choice::from((digit & 1) as u8);
-                let negative = Choice::from(digit as u8 >> 7);
-                let mut scalar_to_add = BlsScalar::conditional_select(
-                    &BlsScalar::zero(),
-                    &BlsScalar::one(),
-                    nonzero,
-                );
-                let point_to_add = JubJubAffine::conditional_select(
-                    &JubJubAffine::identity(),
-                    &wnaf_point_multiples[i],
-                    nonzero,
-                );
-                let point_to_add = JubJubAffine::conditional_select(
-                    &point_to_add,
-                    &-point_to_add,
-                    negative,
-                );
-                scalar_to_add.conditional_negate(negative);
-
-                let prev_accumulator = two * scalar_acc[i];
-                let scalar = prev_accumulator + scalar_to_add;
-                scalar_acc.push(scalar);
-
-                let a = JubJubExtended::from(point_acc[i]);
-                let b = JubJubExtended::from(point_to_add);
-                let point = a + b;
-                point_acc.push(point.into());
-
-                let x_alpha = point_to_add.get_u();
-                let y_alpha = point_to_add.get_v();
-
-                Ok(x_alpha * y_alpha)
-            })
-            .collect::<Result<_, Error>>()?;
-
+        let mut scalar_acc = BlsScalar::zero();
         let mut leading_accumulator = Self::ZERO;
 
         for i in 0..FIXED_BASE_SIGNED_DIGIT_ROUNDS {
             let acc_x = self.append_witness(point_acc[i].get_u());
             let acc_y = self.append_witness(point_acc[i].get_v());
-            let accumulated_bit = self.append_witness(scalar_acc[i]);
+            let accumulated_bit = self.append_witness(scalar_acc);
 
             if i == FIXED_BASE_LEADING_ZERO_ROUNDS {
                 leading_accumulator = accumulated_bit;
@@ -249,33 +203,31 @@ impl Composer {
                 );
             }
 
-            let x_beta = wnaf_point_multiples[i].get_u();
-            let y_beta = wnaf_point_multiples[i].get_v();
+            let xy_beta = base.uv[i];
 
-            let xy_alpha = self.append_witness(xy_alphas[i]);
-            let xy_beta = x_beta * y_beta;
+            // Honest digits are secret: select what they add without branching
+            // on them. The auxiliary product helps with checks on the backend.
+            let digit = signed_digits[FIXED_BASE_SIGNED_DIGIT_ROUNDS - 1 - i];
+            let [scalar_to_add, xy_alpha] =
+                [&BlsScalar::one(), &xy_beta].map(|positive| {
+                    let mut value = BlsScalar::conditional_select(
+                        &BlsScalar::zero(),
+                        positive,
+                        Choice::from((digit & 1) as u8),
+                    );
+                    value.conditional_negate(Choice::from(digit as u8 >> 7));
+                    value
+                });
+            scalar_acc = scalar_acc.double() + scalar_to_add;
 
-            let wnaf_round = constraint_system::ecc::WnafRound {
-                acc_x,
-                acc_y,
-                accumulated_bit,
-                xy_alpha,
-                x_beta,
-                y_beta,
-                xy_beta,
-            };
+            let xy_alpha = self.append_witness(xy_alpha);
 
-            let constraint =
-                Constraint::group_add_fixed_base(&Constraint::new())
-                    .left(wnaf_round.x_beta)
-                    .right(wnaf_round.y_beta)
-                    .constant(wnaf_round.xy_beta)
-                    .a(wnaf_round.acc_x)
-                    .b(wnaf_round.acc_y)
-                    .c(wnaf_round.xy_alpha)
-                    .d(wnaf_round.accumulated_bit);
-
-            self.append_custom_gate(constraint)
+            self.append_row([acc_x, acc_y, xy_alpha, accumulated_bit], |c| {
+                Constraint::group_add_fixed_base(&c)
+                    .left(base.multiples[i].get_u())
+                    .right(base.multiples[i].get_v())
+                    .constant(xy_beta)
+            });
         }
 
         // This row is a shifted-wire anchor for the last fixed-base step.
@@ -288,14 +240,14 @@ impl Composer {
         // This is the final scalar recurrence state
         // It is constrained by the previous fixed-base row as d_w and by
         // assert_equal below
-        let last_accumulated_bit =
-            self.append_witness(scalar_acc[FIXED_BASE_SIGNED_DIGIT_ROUNDS]);
+        let last_accumulated_bit = self.append_witness(scalar_acc);
 
         // Keep this anchor row since removing it would break the shifted-wire
         // chain.
-        let constraint =
-            Constraint::new().a(acc_x).b(acc_y).d(last_accumulated_bit);
-        self.append_gate(constraint);
+        self.append_arithmetic_row(
+            [acc_x, acc_y, Self::ZERO, last_accumulated_bit],
+            |c| c,
+        );
 
         // The first three signed digits (bits 255, 254, and 253) must all be
         // zero. Starting from zero, their weighted sum lies in [-7, 7], so it
@@ -338,53 +290,39 @@ impl Composer {
     }
 }
 
-/// Width-2 NAF of `scalar`, as `compute_windowed_naf(2)` but without
-/// branching on the scalar: digit `i` is bit `i + 1` of `3 * scalar` minus
-/// bit `i + 1` of `scalar`.
-fn naf(scalar: &JubJubScalar) -> [i8; FIXED_BASE_SIGNED_DIGIT_ROUNDS] {
-    let bytes = scalar.to_bytes();
-    let scalar_limbs: [u64; 4] = core::array::from_fn(|i| {
-        u64::from_le_bytes(core::array::from_fn(|j| bytes[8 * i + j]))
-    });
-    // The scalar is below 2^252, so its triple fits four limbs.
-    let mut triple = [0u64; 4];
-    let mut carry = 0u128;
-    for i in 0..4 {
-        let double = scalar_limbs[i] << 1
-            | scalar_limbs.get(i.wrapping_sub(1)).map_or(0, |l| l >> 63);
-        let sum = scalar_limbs[i] as u128 + double as u128 + carry;
-        triple[i] = sum as u64;
-        carry = sum >> 64;
+/// The table of `generator` if it is one of the generators that most circuits
+/// use, whose tables are kept.
+fn known_table(generator: &JubJubExtended) -> Option<&'static FixedBase> {
+    #[cfg(feature = "std")]
+    {
+        static TABLES: [std::sync::OnceLock<FixedBase>; 2] =
+            [const { std::sync::OnceLock::new() }; 2];
+        let coordinates = |point: &JubJubExtended| {
+            [
+                point.get_u(),
+                point.get_v(),
+                point.get_z(),
+                point.get_t1(),
+                point.get_t2(),
+            ]
+        };
+        [
+            (dusk_jubjub::GENERATOR_EXTENDED, dusk_jubjub::GENERATOR),
+            (
+                dusk_jubjub::GENERATOR_NUMS_EXTENDED,
+                dusk_jubjub::GENERATOR_NUMS,
+            ),
+        ]
+        .iter()
+        .zip(&TABLES)
+        .find(|((known, _), _)| coordinates(known) == coordinates(generator))
+        .map(|((_, affine), table)| {
+            table.get_or_init(|| jubjub::fixed_base(affine))
+        })
     }
-    let bit = |limbs: &[u64; 4], i: usize| {
-        limbs.get(i / 64).map_or(0, |l| (l >> (i % 64) & 1) as i8)
-    };
-    core::array::from_fn(|i| bit(&triple, i + 1) - bit(&scalar_limbs, i + 1))
-}
-
-#[cfg(test)]
-mod tests {
-    use ff::Field;
-    use rand::SeedableRng;
-    use rand::rngs::StdRng;
-
-    use super::*;
-
-    #[test]
-    fn naf_matches_windowed_naf() {
-        let mut rng = StdRng::seed_from_u64(0xdead);
-        let edges = [
-            JubJubScalar::zero(),
-            JubJubScalar::one(),
-            -JubJubScalar::one(),
-            JubJubScalar::from(3u64),
-            JubJubScalar::from(u64::MAX),
-        ];
-        for scalar in edges
-            .into_iter()
-            .chain((0..10_000).map(|_| JubJubScalar::random(&mut rng)))
-        {
-            assert_eq!(naf(&scalar), scalar.compute_windowed_naf(2));
-        }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = generator;
+        None
     }
 }
