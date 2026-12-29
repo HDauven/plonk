@@ -109,6 +109,17 @@ impl Composer {
         }
     }
 
+    /// Witnesses on the wires of a row
+    #[cfg(test)]
+    pub(crate) fn wires(&self, row: usize) -> [Witness; 4] {
+        if self.proving_only {
+            self.wire_rows[row]
+        } else {
+            let Gate { a, b, c, d, .. } = self.constraints[row];
+            [a, b, c, d]
+        }
+    }
+
     /// Create a [`Composer`] instance from a compressed circuit
     pub(crate) fn from_bytes(
         compressed: &[u8],
